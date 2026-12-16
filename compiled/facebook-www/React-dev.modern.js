@@ -336,9 +336,9 @@ __DEV__ &&
         : "object" === typeof node &&
           null !== node &&
           node.$$typeof === REACT_LAZY_TYPE &&
-          ("fulfilled" === node._payload.status
-            ? isValidElement(node._payload.value) &&
-              node._payload.value._store &&
+          ("fulfilled" === node._payload.status &&
+          isValidElement(node._payload.value)
+            ? node._payload.value._store &&
               (node._payload.value._store.validated = 1)
             : node._store && (node._store.validated = 1));
     }
@@ -700,7 +700,7 @@ __DEV__ &&
               ((didWarnAboutMessageChannel = !0),
               "undefined" === typeof MessageChannel &&
                 console.error(
-                  "This browser does not have a MessageChannel implementation, so enqueuing tasks via await act(async () => ...) will fail. Please file an issue at https://github.com/facebook/react/issues if you encounter this warning."
+                  "This browser does not have a MessageChannel implementation, so enqueuing tasks via await act(async () => ...) will fail. Please file an issue at https://github.com/react/react/issues if you encounter this warning."
                 ));
             var channel = new MessageChannel();
             channel.port1.onmessage = callback;
@@ -831,7 +831,7 @@ __DEV__ &&
       ],
       replaceState: [
         "replaceState",
-        "Refactor your code to use setState instead (see https://github.com/facebook/react/issues/3236)."
+        "Refactor your code to use setState instead (see https://github.com/react/react/issues/3236)."
       ]
     };
     for (fnName in deprecatedAPIs)
@@ -1482,7 +1482,7 @@ __DEV__ &&
     exports.useTransition = function () {
       return resolveDispatcher().useTransition();
     };
-    exports.version = "19.3.0-www-modern-46103596-20260305";
+    exports.version = "19.3.0-www-modern-07249633-20261216";
     "undefined" !== typeof __REACT_DEVTOOLS_GLOBAL_HOOK__ &&
       "function" ===
         typeof __REACT_DEVTOOLS_GLOBAL_HOOK__.registerInternalModuleStop &&

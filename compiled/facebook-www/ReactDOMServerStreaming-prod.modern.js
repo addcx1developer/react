@@ -55,6 +55,7 @@ var React = require("react"),
   REACT_TRACING_MARKER_TYPE = Symbol.for("react.tracing_marker"),
   REACT_MEMO_CACHE_SENTINEL = Symbol.for("react.memo_cache_sentinel"),
   REACT_VIEW_TRANSITION_TYPE = Symbol.for("react.view_transition"),
+  REACT_RECOVERABLE_TYPE = Symbol.for("react.recoverable"),
   MAYBE_ITERATOR_SYMBOL = Symbol.iterator;
 function getIteratorFn(maybeIterable) {
   if (null === maybeIterable || "object" !== typeof maybeIterable) return null;
@@ -67,7 +68,11 @@ var REACT_OPTIMISTIC_KEY = Symbol.for("react.optimistic_key"),
   isArrayImpl = Array.isArray,
   dynamicFeatureFlags = require("ReactFeatureFlags"),
   enableTransitionTracing = dynamicFeatureFlags.enableTransitionTracing,
-  enableViewTransition = dynamicFeatureFlags.enableViewTransition;
+  enableSuspenseThrottleConfig =
+    dynamicFeatureFlags.enableSuspenseThrottleConfig,
+  enableViewTransition = dynamicFeatureFlags.enableViewTransition,
+  enableViewTransitionParentEnterExit =
+    dynamicFeatureFlags.enableViewTransitionParentEnterExit;
 function murmurhash3_32_gc(key, seed) {
   var remainder = key.length & 3;
   var bytes = key.length - remainder;
@@ -128,8 +133,13 @@ function writeChunkAndReturn(destination, chunk) {
   destination.buffer += chunk;
   return !0;
 }
-var assign = Object.assign,
-  hasOwnProperty = Object.prototype.hasOwnProperty,
+var assign = Object.assign;
+function getValidSuspenseThrottle(value) {
+  return "number" === typeof value && 0 <= value && Infinity !== value
+    ? value
+    : null;
+}
+var hasOwnProperty = Object.prototype.hasOwnProperty,
   VALID_ATTRIBUTE_NAME_REGEX = RegExp(
     "^[:A-Z_a-z\\u00C0-\\u00D6\\u00D8-\\u00F6\\u00F8-\\u02FF\\u0370-\\u037D\\u037F-\\u1FFF\\u200C-\\u200D\\u2070-\\u218F\\u2C00-\\u2FEF\\u3001-\\uD7FF\\uF900-\\uFDCF\\uFDF0-\\uFFFD][:A-Z_a-z\\u00C0-\\u00D6\\u00D8-\\u00F6\\u00F8-\\u02FF\\u0370-\\u037D\\u037F-\\u1FFF\\u200C-\\u200D\\u2070-\\u218F\\u2C00-\\u2FEF\\u3001-\\uD7FF\\uF900-\\uFDCF\\uFDF0-\\uFFFD\\-.0-9\\u00B7\\u0300-\\u036F\\u203F-\\u2040]*$"
   ),
@@ -383,6 +393,8 @@ function getSuspenseViewTransition(parentViewTransition) {
         enter: "none",
         exit: "none",
         share: parentViewTransition.update,
+        parentEnter: "none",
+        parentExit: "none",
         name: parentViewTransition.autoName,
         autoName: parentViewTransition.autoName,
         nameIdx: 0
@@ -443,7 +455,21 @@ function pushViewTransitionAttributes(target, formatContext) {
       "none" !== formatContext.exit &&
         pushStringAttribute(target, "vt-exit", formatContext.exit),
       "none" !== formatContext.share &&
-        pushStringAttribute(target, "vt-share", formatContext.share)));
+        pushStringAttribute(target, "vt-share", formatContext.share),
+      enableViewTransitionParentEnterExit &&
+        "none" !== formatContext.parentEnter &&
+        pushStringAttribute(
+          target,
+          "vt-parent-enter",
+          formatContext.parentEnter
+        ),
+      enableViewTransitionParentEnterExit &&
+        "none" !== formatContext.parentExit &&
+        pushStringAttribute(
+          target,
+          "vt-parent-exit",
+          formatContext.parentExit
+        )));
 }
 var styleNameCache = new Map();
 function pushStyleAttribute(target, style) {
@@ -637,6 +663,7 @@ function pushAttribute(target, name, value) {
     case "async":
     case "autoPlay":
     case "controls":
+    case "credentialless":
     case "default":
     case "defer":
     case "disabled":
@@ -725,8 +752,8 @@ function pushAttribute(target, name, value) {
             case "symbol":
               return;
             case "boolean":
-              var prefix$8 = name.toLowerCase().slice(0, 5);
-              if ("data-" !== prefix$8 && "aria-" !== prefix$8) return;
+              var prefix$9 = name.toLowerCase().slice(0, 5);
+              if ("data-" !== prefix$9 && "aria-" !== prefix$9) return;
           }
           target.push(" ", name, '="', escapeTextForBrowser(value), '"');
         }
@@ -1513,10 +1540,10 @@ function pushStartInstance(
             styleQueue.sheets.set(href, resource);
             hoistableState && hoistableState.stylesheets.add(resource);
           } else if (styleQueue) {
-            var resource$9 = styleQueue.sheets.get(href);
-            resource$9 &&
+            var resource$10 = styleQueue.sheets.get(href);
+            resource$10 &&
               hoistableState &&
-              hoistableState.stylesheets.add(resource$9);
+              hoistableState.stylesheets.add(resource$10);
           }
           textEmbedded && target$jscomp$0.push("\x3c!-- --\x3e");
           JSCompiler_inline_result$jscomp$4 = null;
@@ -1843,7 +1870,7 @@ function pushStartInstance(
             nonce: props.nonce,
             type: props.type,
             fetchPriority: props.fetchPriority,
-            referrerPolicy: props.refererPolicy
+            referrerPolicy: props.referrerPolicy
           })),
           0 <= (headers.remainingCapacity -= header.length + 2))
             ? ((renderState.resets.image[key$jscomp$0] = PRELOAD_NO_CREDS),
@@ -2138,7 +2165,15 @@ function writeEndSegment(destination, formatContext) {
       throw Error("Unknown insertion mode. This is a bug in React.");
   }
 }
-var regexForJSStringsInInstructionScripts = /[<\u2028\u2029]/g;
+var completeBoundaryScriptFunctionOnly = enableSuspenseThrottleConfig
+    ? '$RV=function(f){for(var k=performance.now(),e=1;e<f.length;e+=2)for(var g=f[e].querySelectorAll("template[id]"),h=0;h<g.length;h++)g[h]._reactFallbackTime=k;for(k=0;k<f.length;k+=2){var c=f[k];e=f[k+1];null!==e.parentNode&&e.parentNode.removeChild(e);if(g=c.parentNode){h=c.previousSibling;var b=0;do{if(c&&8===c.nodeType){var a=c.data;if("/$"===a||"/&"===a)if(0===b)break;else b--;else"$"!==a&&"$?"!==a&&"$~"!==a&&"$!"!==a&&"&"!==a||b++}a=c.nextSibling;g.removeChild(c);c=a}while(c);for(;e.firstChild;)g.insertBefore(e.firstChild,c);h.data="$";h._reactRetry&&requestAnimationFrame(h._reactRetry)}}f.length=0};\n$RC=function(){function f(b){var a,d=null!=(a=b[0]._reactFallbackTime)?a:$RT;return Math.min(d+b[2],b[3])}function k(b){b<c&&(clearTimeout(h),c=b,h=setTimeout(e,b-performance.now()))}function e(){for(var b=[],a=[],d=Math.max(c,performance.now())+10,m=0;m<g.length;m++){var l=g[m];-1===c||f(l)<=d?b.push(l[0],l[1]):a.push(l)}g=a;c=Infinity;b.length&&$RV(b);b=Infinity;for(d=0;d<a.length;d++)b=Math.min(b,f(a[d]));k(b)}var g=[],h,c=Infinity;return function(b,a,d){"string"!==typeof a&&\n(d=a[1],a=a[0]);if(a=document.getElementById(a))(b=document.getElementById(b))?(b.previousSibling.data="$~",void 0===d&&(d="number"===typeof $RG?$RG:300),d=[b,a,d,2300>performance.now()?2300:Infinity],g.push(d),"number"!==typeof $RT?-1!==c&&(c=-1,requestAnimationFrame(e)):k(f(d))):a.parentNode.removeChild(a)}}();'
+    : '$RB=[];$RV=function(a){$RT=performance.now();for(var b=0;b<a.length;b+=2){var c=a[b],e=a[b+1];null!==e.parentNode&&e.parentNode.removeChild(e);var f=c.parentNode;if(f){var g=c.previousSibling,h=0;do{if(c&&8===c.nodeType){var d=c.data;if("/$"===d||"/&"===d)if(0===h)break;else h--;else"$"!==d&&"$?"!==d&&"$~"!==d&&"$!"!==d&&"&"!==d||h++}d=c.nextSibling;f.removeChild(c);c=d}while(c);for(;e.firstChild;)f.insertBefore(e.firstChild,c);g.data="$";g._reactRetry&&requestAnimationFrame(g._reactRetry)}}a.length=0};\n$RC=function(a,b){if(b=document.getElementById(b))(a=document.getElementById(a))?(a.previousSibling.data="$~",$RB.push(a,b),2===$RB.length&&("number"!==typeof $RT?requestAnimationFrame($RV.bind(null,$RB)):(a=performance.now(),setTimeout($RV.bind(null,$RB),2300>a&&2E3<a?2300-a:$RT+300-a)))):b.parentNode.removeChild(b)};',
+  completeBoundaryWithStylesScript1FullPartial =
+    (enableSuspenseThrottleConfig
+      ? '$RM=new Map;$RR=function(e){return function(t,f,m,g){e(t,[f,g],m)}}(function(e,t,f){function m(u){this._p=null;u()}for(var g=new Map,v=document,n,b,h=v.querySelectorAll("link[data-precedence],style[data-precedence]"),w=[],p=0;b=h[p++];)"not all"===b.getAttribute("media")?w.push(b):("LINK"===b.tagName&&$RM.set(b.getAttribute("href"),b),g.set(b.dataset.precedence,n=b));h=0;b=[];var q,a;for(p=!0;;){if(p){var k=f[h++];if(!k){p=!1;h=0;continue}var c=!1,r=0;var d=k[r++];if(a=$RM.get(d)){var l=a._p;\nc=!0}else{a=v.createElement("link");a.href=d;a.rel="stylesheet";for(a.dataset.precedence=q=k[r++];l=k[r++];)a.setAttribute(l,k[r++]);l=a._p=new Promise(function(u,x){a.onload=m.bind(a,u);a.onerror=m.bind(a,x)});$RM.set(d,a)}d=a.getAttribute("media");!l||d&&!matchMedia(d).matches||b.push(l);if(c)continue}else{a=w[h++];if(!a)break;q=a.getAttribute("data-precedence");a.removeAttribute("media")}c=g.get(q)||n;c===n&&(n=a);g.set(q,a);c?c.parentNode.insertBefore(a,c.nextSibling):(c=v.head,\nc.insertBefore(a,c.firstChild))}if(f=document.getElementById(e))f.previousSibling.data="$~";Promise.all(b).then($RC.bind(null,e,t),$RX.bind(null,e,"CSS failed to load"))});'
+      : '$RM=new Map;$RR=function(n,w,p){function u(q){this._p=null;q()}for(var r=new Map,t=document,h,b,e=t.querySelectorAll("link[data-precedence],style[data-precedence]"),v=[],k=0;b=e[k++];)"not all"===b.getAttribute("media")?v.push(b):("LINK"===b.tagName&&$RM.set(b.getAttribute("href"),b),r.set(b.dataset.precedence,h=b));e=0;b=[];var l,a;for(k=!0;;){if(k){var f=p[e++];if(!f){k=!1;e=0;continue}var c=!1,m=0;var d=f[m++];if(a=$RM.get(d)){var g=a._p;c=!0}else{a=t.createElement("link");a.href=d;a.rel=\n"stylesheet";for(a.dataset.precedence=l=f[m++];g=f[m++];)a.setAttribute(g,f[m++]);g=a._p=new Promise(function(q,x){a.onload=u.bind(a,q);a.onerror=u.bind(a,x)});$RM.set(d,a)}d=a.getAttribute("media");!g||d&&!matchMedia(d).matches||b.push(g);if(c)continue}else{a=v[e++];if(!a)break;l=a.getAttribute("data-precedence");a.removeAttribute("media")}c=r.get(l)||h;c===h&&(h=a);r.set(l,a);c?c.parentNode.insertBefore(a,c.nextSibling):(c=t.head,c.insertBefore(a,c.firstChild))}if(p=document.getElementById(n))p.previousSibling.data=\n"$~";Promise.all(b).then($RC.bind(null,n,w),$RX.bind(null,n,"CSS failed to load"))};') +
+    '$RR("',
+  regexForJSStringsInInstructionScripts = /[<\u2028\u2029]/g;
 function escapeJSStringsForInstructionScripts(input) {
   return JSON.stringify(input).replace(
     regexForJSStringsInInstructionScripts,
@@ -2740,7 +2775,7 @@ function preloadModule(href, options) {
           break;
         default:
           if (resumableState.moduleUnknownResources.hasOwnProperty(as)) {
-            var resources = resumableState.unknownResources[as];
+            var resources = resumableState.moduleUnknownResources[as];
             if (resources.hasOwnProperty(href)) return;
           } else
             (resources = {}),
@@ -3080,10 +3115,9 @@ function pushTreeContext(baseContext, totalChildren, index) {
   var length = 32 - clz32(totalChildren) + baseLength;
   if (30 < length) {
     var numberOfOverflowBits = baseLength - (baseLength % 5);
-    length = (
-      baseIdWithLeadingBit &
-      ((1 << numberOfOverflowBits) - 1)
-    ).toString(32);
+    length = (baseIdWithLeadingBit & ((1 << numberOfOverflowBits) - 1))
+      .toString(32)
+      .padStart(numberOfOverflowBits / 5, "0");
     baseIdWithLeadingBit >>= numberOfOverflowBits;
     baseLength -= numberOfOverflowBits;
     return {
@@ -3119,7 +3153,12 @@ function trackUsedThenable(thenableState, thenable, index) {
     case "fulfilled":
       return thenable.value;
     case "rejected":
-      throw thenable.reason;
+      thenableState = thenable.reason;
+      if (void 0 === thenableState && !("reason" in thenable))
+        throw Error(
+          "A rejected Promise was passed to React without a `reason` property. React threw a generic error from where the Promise was used to assist in identifying the problematic Promise. Make sure that instrumented Promises correctly set the `reason` property when setting `status` to `'rejected'`."
+        );
+      throw thenableState;
     default:
       "string" === typeof thenable.status
         ? thenable.then(noop, noop)
@@ -3177,8 +3216,50 @@ var objectIs = "function" === typeof Object.is ? Object.is : is,
   actionStateCounter = 0,
   actionStateMatchingIndex = -1,
   thenableIndexCounter = 0,
-  thenableState = null,
-  renderPhaseUpdates = null,
+  thenableState = null;
+function createRecoverableError(recoverable) {
+  recoverable = recoverable._reason;
+  if ("function" === typeof recoverable)
+    try {
+      var initializedReason = recoverable();
+    } catch ($jscomp$unused$catch) {
+      initializedReason =
+        "The reason for browser-only rendering could not be determined because its initializer threw.";
+    }
+  else initializedReason = recoverable;
+  initializedReason = Error(
+    "Browser-only rendering was requested by `browser()`.",
+    void 0 === recoverable ? void 0 : { cause: initializedReason }
+  );
+  Object.defineProperty(initializedReason, REACT_RECOVERABLE_TYPE, {
+    value: !0
+  });
+  return initializedReason;
+}
+function isRecoverableError(error) {
+  return "object" !== typeof error || null === error
+    ? !1
+    : !0 === error[REACT_RECOVERABLE_TYPE];
+}
+function cloneRecoverableErrorAsFatal(recoverableError) {
+  var fatalRecoverableError = Error(
+    "The server render could not complete because client rendering was requested outside a Suspense boundary. See this error's cause for additional details.",
+    hasOwnProperty.call(recoverableError, "cause")
+      ? { cause: recoverableError.cause }
+      : void 0
+  );
+  recoverableError = recoverableError.stack;
+  if (void 0 !== recoverableError) {
+    var frameStart = recoverableError.indexOf("\n");
+    fatalRecoverableError.stack =
+      fatalRecoverableError.name +
+      ": " +
+      fatalRecoverableError.message +
+      (-1 === frameStart ? "" : recoverableError.slice(frameStart));
+  } else fatalRecoverableError.stack = void 0;
+  return fatalRecoverableError;
+}
+var renderPhaseUpdates = null,
   numberOfReRenders = 0;
 function resolveCurrentlyRenderingComponent() {
   if (null === currentlyRenderingComponent)
@@ -3366,11 +3447,11 @@ function useActionState(action, initialState, permalink) {
       });
     return [initialState, action, !1];
   }
-  var boundAction$22 = action.bind(null, initialState);
+  var boundAction$23 = action.bind(null, initialState);
   return [
     initialState,
     function (payload) {
-      boundAction$22(payload);
+      boundAction$23(payload);
     },
     !1
   ];
@@ -3391,6 +3472,8 @@ var HooksDispatcher = {
     use: function (usable) {
       if (null !== usable && "object" === typeof usable) {
         if ("function" === typeof usable.then) return unwrapThenable(usable);
+        if (usable.$$typeof === REACT_RECOVERABLE_TYPE)
+          throw createRecoverableError(usable);
         if (usable.$$typeof === REACT_CONTEXT_TYPE) return usable._currentValue;
       }
       throw Error("An unsupported type was passed to use(): " + String(usable));
@@ -3477,7 +3560,8 @@ var HooksDispatcher = {
     },
     cacheSignal: function () {
       throw Error("Not implemented.");
-    }
+    },
+    units: null
   },
   prefix,
   suffix;
@@ -3526,16 +3610,35 @@ function describeNativeComponentFrame(fn, construct) {
             } else {
               try {
                 Fake.call();
-              } catch (x$24) {
-                control = x$24;
+              } catch (x$25) {
+                control = x$25;
               }
-              fn.call(Fake.prototype);
+              Fake = !1;
+              try {
+                var prevProps = Object.getOwnPropertyDescriptor(
+                  fn.prototype,
+                  "props"
+                );
+                Object.defineProperty(fn.prototype, "props", {
+                  configurable: !0,
+                  set: function () {
+                    throw Error();
+                  }
+                });
+                Fake = !0;
+                new fn();
+              } finally {
+                Fake &&
+                  (void 0 !== prevProps
+                    ? Object.defineProperty(fn.prototype, "props", prevProps)
+                    : delete fn.prototype.props);
+              }
             }
           } else {
             try {
               throw Error();
-            } catch (x$25) {
-              control = x$25;
+            } catch (x$26) {
+              control = x$26;
             }
             (Fake = fn()) &&
               "function" === typeof Fake.catch &&
@@ -3759,6 +3862,7 @@ function RequestInstance(
   rootFormatContext,
   progressiveChunkSize,
   onError,
+  onBrowserBailout,
   onAllReady,
   onShellReady,
   onShellError,
@@ -3773,30 +3877,30 @@ function RequestInstance(
   this.rootFormatContext = rootFormatContext;
   this.progressiveChunkSize =
     void 0 === progressiveChunkSize ? 12800 : progressiveChunkSize;
-  this.status = 10;
+  this.status = 11;
   this.fatalError = null;
+  this.aborted = !1;
   this.pendingRootTasks = this.allPendingTasks = this.nextSegmentId = 0;
   this.completedPreambleSegments = this.completedRootSegment = null;
   this.byteSize = 0;
   this.abortableTasks = abortSet;
   this.pingedTasks = [];
+  this.currentTask = null;
   this.clientRenderedBoundaries = [];
   this.completedBoundaries = [];
   this.partialBoundaries = [];
-  this.trackedPostpones = null;
+  this.postponedState = this.trackedPostpones = null;
   this.onError = void 0 === onError ? defaultErrorHandler : onError;
+  this.onBrowserBailout = void 0 === onBrowserBailout ? noop : onBrowserBailout;
   this.onAllReady = void 0 === onAllReady ? noop : onAllReady;
   this.onShellReady = void 0 === onShellReady ? noop : onShellReady;
   this.onShellError = void 0 === onShellError ? noop : onShellError;
   this.onFatalError = void 0 === onFatalError ? noop : onFatalError;
+  this.renderLifetimeController = null;
   this.formState = void 0 === formState ? null : formState;
+  this.requestContext = null;
 }
 var currentRequest = null;
-function pingTask(request, task) {
-  request.pingedTasks.push(task);
-  1 === request.pingedTasks.length &&
-    (request.flushScheduled = null !== request.destination);
-}
 function createSuspenseBoundary(
   request,
   row,
@@ -3820,6 +3924,7 @@ function createSuspenseBoundary(
     preamble: preamble,
     tracked: null
   };
+  enableSuspenseThrottleConfig && (fallbackAbortableTasks.throttle = null);
   null !== row &&
     (row.pendingTasks++,
     (preamble = row.boundaries),
@@ -3858,8 +3963,16 @@ function createRenderTask(
     replay: null,
     node: node,
     childIndex: childIndex,
-    ping: function () {
-      return pingTask(request, task);
+    ping: {
+      resolve: function () {
+        request.pingedTasks.push(task);
+      },
+      reject: function (error) {
+        request.aborted
+          ? task.abortSet.delete(task) &&
+            finishAbortedTask(task, request, error)
+          : request.pingedTasks.push(task);
+      }
     },
     blockedBoundary: blockedBoundary,
     blockedSegment: blockedSegment,
@@ -3903,8 +4016,16 @@ function createReplayTask(
     replay: replay,
     node: node,
     childIndex: childIndex,
-    ping: function () {
-      return pingTask(request, task);
+    ping: {
+      resolve: function () {
+        request.pingedTasks.push(task);
+      },
+      reject: function (error) {
+        request.aborted
+          ? task.abortSet.delete(task) &&
+            finishAbortedTask(task, request, error)
+          : request.pingedTasks.push(task);
+      }
     },
     blockedBoundary: blockedBoundary,
     blockedSegment: null,
@@ -3987,22 +4108,26 @@ function getThrownInfo(node$jscomp$0) {
   return errorInfo;
 }
 function logRecoverableError(request, error, errorInfo) {
+  if (isRecoverableError(error))
+    return (request = request.onBrowserBailout), request(error, errorInfo), "";
   request = request.onError;
   error = request(error, errorInfo);
-  if (null == error || "string" === typeof error) return error;
+  if (null == error || "string" === typeof error)
+    return "" === error ? void 0 : error;
 }
 function fatalError(request, error) {
   var onShellError = request.onShellError,
     onFatalError = request.onFatalError;
-  onShellError(error);
+  0 !== request.pendingRootTasks && onShellError(error);
   onFatalError(error);
+  endRenderLifetime(request);
   null !== request.destination
-    ? ((request.status = 14),
+    ? ((request.status = 13),
       (request = request.destination),
       (request.done = !0),
       (request.fatal = !0),
       (request.error = error))
-    : ((request.status = 13), (request.fatalError = error));
+    : ((request.status = 12), request.aborted || (request.fatalError = error));
 }
 function finishSuspenseListRow(request, row) {
   unblockSuspenseListRow(request, row.next, row.hoistables);
@@ -4128,7 +4253,7 @@ function renderSuspenseListRows(request, task, keyPath, rows, revealOrder) {
     for (node = 0; node < keyPath; node++) {
       resumeSegmentID =
         "unstable_legacy-backwards" === revealOrder ? keyPath - 1 - node : node;
-      var node$39 = rows[resumeSegmentID];
+      var node$40 = rows[resumeSegmentID];
       task.row = previousSuspenseListRow = createSuspenseListRow(
         previousSuspenseListRow
       );
@@ -4148,7 +4273,7 @@ function renderSuspenseListRows(request, task, keyPath, rows, revealOrder) {
       resumeSlots.children.splice(n, 0, newSegment);
       task.blockedSegment = newSegment;
       try {
-        renderNode(request, task, node$39, resumeSegmentID),
+        renderNode(request, task, node$40, resumeSegmentID),
           pushSegmentFinale(
             newSegment.chunks,
             request.renderState,
@@ -4159,9 +4284,7 @@ function renderSuspenseListRows(request, task, keyPath, rows, revealOrder) {
           0 === --previousSuspenseListRow.pendingTasks &&
             finishSuspenseListRow(request, previousSuspenseListRow);
       } catch (thrownValue) {
-        throw (
-          ((newSegment.status = 12 === request.status ? 3 : 4), thrownValue)
-        );
+        throw ((newSegment.status = request.aborted ? 3 : 4), thrownValue);
       }
     }
     task.blockedSegment = resumeSlots;
@@ -4242,9 +4365,9 @@ function renderElement(request, task, keyPath, type, props, ref) {
       var defaultProps = type.defaultProps;
       if (defaultProps) {
         newProps === props && (newProps = assign({}, newProps, props));
-        for (var propName$44 in defaultProps)
-          void 0 === newProps[propName$44] &&
-            (newProps[propName$44] = defaultProps[propName$44]);
+        for (var propName$45 in defaultProps)
+          void 0 === newProps[propName$45] &&
+            (newProps[propName$45] = defaultProps[propName$45]);
       }
       var JSCompiler_inline_result = newProps;
       var context = emptyContextObject,
@@ -4347,14 +4470,14 @@ function renderElement(request, task, keyPath, type, props, ref) {
         } else internalInstance.queue = null;
       }
       var nextChildren = JSCompiler_inline_result$jscomp$0.render();
-      if (12 === request.status) throw null;
+      if (request.aborted) throw null;
       var prevKeyPath = task.keyPath;
       task.keyPath = keyPath;
       renderNodeDestructive(request, task, nextChildren, -1);
       task.keyPath = prevKeyPath;
     } else {
       var value = renderWithHooks(request, task, keyPath, type, props, void 0);
-      if (12 === request.status) throw null;
+      if (request.aborted) throw null;
       finishFunctionComponent(
         request,
         task,
@@ -4377,7 +4500,7 @@ function renderElement(request, task, keyPath, type, props, ref) {
       task.formatContext = prevContext;
       task.keyPath = prevKeyPath$jscomp$0;
     } else {
-      var children$41 = pushStartInstance(
+      var children$42 = pushStartInstance(
         segment.chunks,
         type,
         props,
@@ -4389,13 +4512,13 @@ function renderElement(request, task, keyPath, type, props, ref) {
         segment.lastPushedText
       );
       segment.lastPushedText = !1;
-      var prevContext$42 = task.formatContext,
-        prevKeyPath$43 = task.keyPath;
+      var prevContext$43 = task.formatContext,
+        prevKeyPath$44 = task.keyPath;
       task.keyPath = keyPath;
       if (
         3 ===
         (task.formatContext = getChildFormatContext(
-          prevContext$42,
+          prevContext$43,
           type,
           props
         )).insertionMode
@@ -4411,8 +4534,7 @@ function renderElement(request, task, keyPath, type, props, ref) {
         segment.preambleChildren.push(preambleSegment);
         task.blockedSegment = preambleSegment;
         try {
-          (preambleSegment.status = 6),
-            renderNode(request, task, children$41, -1),
+          renderNode(request, task, children$42, -1),
             pushSegmentFinale(
               preambleSegment.chunks,
               request.renderState,
@@ -4423,9 +4545,9 @@ function renderElement(request, task, keyPath, type, props, ref) {
         } finally {
           task.blockedSegment = segment;
         }
-      } else renderNode(request, task, children$41, -1);
-      task.formatContext = prevContext$42;
-      task.keyPath = prevKeyPath$43;
+      } else renderNode(request, task, children$42, -1);
+      task.formatContext = prevContext$43;
+      task.keyPath = prevKeyPath$44;
       a: {
         var target = segment.chunks,
           resumableState = request.resumableState;
@@ -4450,19 +4572,19 @@ function renderElement(request, task, keyPath, type, props, ref) {
           case "wbr":
             break a;
           case "body":
-            if (1 >= prevContext$42.insertionMode) {
+            if (1 >= prevContext$43.insertionMode) {
               resumableState.hasBody = !0;
               break a;
             }
             break;
           case "html":
-            if (0 === prevContext$42.insertionMode) {
+            if (0 === prevContext$43.insertionMode) {
               resumableState.hasHtml = !0;
               break a;
             }
             break;
           case "head":
-            if (1 >= prevContext$42.insertionMode) break a;
+            if (1 >= prevContext$43.insertionMode) break a;
         }
         target.push(endChunkForTag(type));
       }
@@ -4491,10 +4613,10 @@ function renderElement(request, task, keyPath, type, props, ref) {
         } else if ("hidden" !== props.mode) {
           segment$jscomp$0.chunks.push("\x3c!--&--\x3e");
           segment$jscomp$0.lastPushedText = !1;
-          var prevKeyPath$46 = task.keyPath;
+          var prevKeyPath$47 = task.keyPath;
           task.keyPath = keyPath;
           renderNode(request, task, props.children, -1);
-          task.keyPath = prevKeyPath$46;
+          task.keyPath = prevKeyPath$47;
           segment$jscomp$0.chunks.push("\x3c!--/&--\x3e");
           segment$jscomp$0.lastPushedText = !1;
         }
@@ -4517,11 +4639,14 @@ function renderElement(request, task, keyPath, type, props, ref) {
             var iteratorFn = getIteratorFn(children$jscomp$0);
             if (iteratorFn) {
               var iterator = iteratorFn.call(children$jscomp$0);
+              if (request.aborted) throw null;
               if (iterator) {
                 var step = iterator.next();
+                if (request.aborted) throw null;
                 if (!step.done) {
                   do step = iterator.next();
                   while (!step.done);
+                  if (request.aborted) throw null;
                   renderSuspenseListRows(
                     request,
                     task,
@@ -4535,7 +4660,7 @@ function renderElement(request, task, keyPath, type, props, ref) {
             }
           }
           if ("together" === revealOrder) {
-            var prevKeyPath$40 = task.keyPath,
+            var prevKeyPath$41 = task.keyPath,
               prevRow = task.row,
               newRow = (task.row = createSuspenseListRow(null));
             newRow.boundaries = [];
@@ -4544,7 +4669,7 @@ function renderElement(request, task, keyPath, type, props, ref) {
             renderNodeDestructive(request, task, children$jscomp$0, -1);
             0 === --newRow.pendingTasks &&
               finishSuspenseListRow(request, newRow);
-            task.keyPath = prevKeyPath$40;
+            task.keyPath = prevKeyPath$41;
             task.row = prevRow;
             null !== prevRow &&
               0 < newRow.pendingTasks &&
@@ -4578,6 +4703,20 @@ function renderElement(request, task, keyPath, type, props, ref) {
             enter = getViewTransitionClassName(props.default, props.enter),
             exit = getViewTransitionClassName(props.default, props.exit),
             share = getViewTransitionClassName(props.default, props.share),
+            parentEnter =
+              enableViewTransitionParentEnterExit &&
+              void 0 !== props.parentEnter
+                ? getViewTransitionClassName(props.default, props.parentEnter)
+                : void 0,
+            parentExit =
+              enableViewTransitionParentEnterExit && void 0 !== props.parentExit
+                ? getViewTransitionClassName(props.default, props.parentExit)
+                : void 0,
+            hasParentEnterHandler =
+              enableViewTransitionParentEnterExit &&
+              null != props.onParentEnter,
+            hasParentExitHandler =
+              enableViewTransitionParentEnterExit && null != props.onParentExit,
             name = props.name;
           null == update && (update = "auto");
           null == enter && (enter = "auto");
@@ -4598,11 +4737,22 @@ function renderElement(request, task, keyPath, type, props, ref) {
           prevContext$jscomp$0.tagScope & 16
             ? (resumableState$jscomp$1.instructions |= 128)
             : (enter = "none");
+          var resolvedParentEnter = "none",
+            resolvedParentExit = "none";
+          enableViewTransitionParentEnterExit &&
+            (null != parentEnter &&
+              0 !== (prevContext$jscomp$0.tagScope & 256) &&
+              (resolvedParentEnter = parentEnter),
+            null != parentExit &&
+              0 !== (prevContext$jscomp$0.tagScope & 128) &&
+              (resolvedParentExit = parentExit));
           var viewTransition = {
               update: update,
               enter: enter,
               exit: exit,
               share: share,
+              parentEnter: resolvedParentEnter,
+              parentExit: resolvedParentExit,
               name: name,
               autoName: autoName,
               nameIdx: 0
@@ -4611,6 +4761,19 @@ function renderElement(request, task, keyPath, type, props, ref) {
           subtreeScope =
             "none" !== update ? subtreeScope | 32 : subtreeScope & -33;
           "none" !== enter && (subtreeScope |= 64);
+          enableViewTransitionParentEnterExit &&
+            ("none" !== enter
+              ? (subtreeScope |= 256)
+              : 0 === (prevContext$jscomp$0.tagScope & 256) ||
+                ("none" !== parentEnter &&
+                  (void 0 !== parentEnter || hasParentEnterHandler)) ||
+                (subtreeScope &= -257),
+            "none" !== exit
+              ? (subtreeScope |= 128)
+              : 0 === (prevContext$jscomp$0.tagScope & 128) ||
+                ("none" !== parentExit &&
+                  (void 0 !== parentExit || hasParentExitHandler)) ||
+                (subtreeScope &= -129));
           var JSCompiler_inline_result$jscomp$3 = createFormatContext(
             prevContext$jscomp$0.insertionMode,
             prevContext$jscomp$0.selectedValue,
@@ -4632,29 +4795,29 @@ function renderElement(request, task, keyPath, type, props, ref) {
           return;
         }
       case REACT_SCOPE_TYPE:
-        var prevKeyPath$47 = task.keyPath;
+        var prevKeyPath$48 = task.keyPath;
         task.keyPath = keyPath;
         renderNodeDestructive(request, task, props.children, -1);
-        task.keyPath = prevKeyPath$47;
+        task.keyPath = prevKeyPath$48;
         return;
       case REACT_SUSPENSE_TYPE:
         a: if (null !== task.replay) {
-          var prevKeyPath$26 = task.keyPath,
-            prevContext$27 = task.formatContext,
-            prevRow$28 = task.row;
+          var prevKeyPath$27 = task.keyPath,
+            prevContext$28 = task.formatContext,
+            prevRow$29 = task.row;
           task.keyPath = keyPath;
           task.formatContext = getSuspenseContentFormatContext(
             request.resumableState,
-            prevContext$27
+            prevContext$28
           );
           task.row = null;
-          var content$29 = props.children;
+          var content$30 = props.children;
           try {
-            renderNode(request, task, content$29, -1);
+            renderNode(request, task, content$30, -1);
           } finally {
-            (task.keyPath = prevKeyPath$26),
-              (task.formatContext = prevContext$27),
-              (task.row = prevRow$28);
+            (task.keyPath = prevKeyPath$27),
+              (task.formatContext = prevContext$28),
+              (task.row = prevRow$29);
           }
         } else {
           var prevKeyPath$jscomp$5 = task.keyPath,
@@ -4679,15 +4842,19 @@ function renderElement(request, task, keyPath, type, props, ref) {
                   }
                 : null,
               defer
-            ),
-            boundarySegment = createPendingSegment(
-              request,
-              parentSegment.chunks.length,
-              newBoundary,
-              task.formatContext,
-              !1,
-              !1
             );
+          if (enableSuspenseThrottleConfig) {
+            var throttle = getValidSuspenseThrottle(props.unstable_throttle);
+            newBoundary.throttle = throttle;
+          }
+          var boundarySegment = createPendingSegment(
+            request,
+            parentSegment.chunks.length,
+            newBoundary,
+            task.formatContext,
+            !1,
+            !1
+          );
           parentSegment.children.push(boundarySegment);
           parentSegment.lastPushedText = !1;
           var contentRootSegment = createPendingSegment(
@@ -4733,7 +4900,6 @@ function renderElement(request, task, keyPath, type, props, ref) {
               replaceSuspenseComponentStackWithSuspenseFallbackStack(
                 suspenseComponentStack
               );
-            boundarySegment.status = 6;
             try {
               renderNode(request, task, fallback, -1),
                 pushSegmentFinale(
@@ -4745,7 +4911,7 @@ function renderElement(request, task, keyPath, type, props, ref) {
                 (boundarySegment.status = 1);
             } catch (thrownValue) {
               throw (
-                ((boundarySegment.status = 12 === request.status ? 3 : 4),
+                ((boundarySegment.status = request.aborted ? 3 : 4),
                 thrownValue)
               );
             } finally {
@@ -4792,7 +4958,6 @@ function renderElement(request, task, keyPath, type, props, ref) {
               prevContext$jscomp$1
             );
             task.row = null;
-            contentRootSegment.status = 6;
             try {
               if (
                 (renderNode(request, task, content, -1),
@@ -4822,12 +4987,12 @@ function renderElement(request, task, keyPath, type, props, ref) {
                 null !== prevRow$jscomp$0 &&
                   prevRow$jscomp$0.together &&
                   tryToResolveTogetherRow(request, prevRow$jscomp$0);
-            } catch (thrownValue$30) {
+            } catch (thrownValue$31) {
               newBoundary.status = 4;
-              if (12 === request.status) {
+              if (request.aborted) {
                 contentRootSegment.status = 3;
                 var error = request.fatalError;
-              } else (contentRootSegment.status = 4), (error = thrownValue$30);
+              } else (contentRootSegment.status = 4), (error = thrownValue$31);
               var thrownInfo = getThrownInfo(task.componentStack),
                 errorDigest = logRecoverableError(request, error, thrownInfo);
               newBoundary.errorDigest = errorDigest;
@@ -4887,6 +5052,7 @@ function renderElement(request, task, keyPath, type, props, ref) {
             propsWithoutRef,
             ref
           );
+          if (request.aborted) throw null;
           finishFunctionComponent(
             request,
             task,
@@ -4931,8 +5097,9 @@ function renderElement(request, task, keyPath, type, props, ref) {
           return;
         case REACT_CONSUMER_TYPE:
           var render = props.children,
-            newChildren = render(type._context._currentValue),
-            prevKeyPath$jscomp$7 = task.keyPath;
+            newChildren = render(type._context._currentValue);
+          if (request.aborted) throw null;
+          var prevKeyPath$jscomp$7 = task.keyPath;
           task.keyPath = keyPath;
           renderNodeDestructive(request, task, newChildren, -1);
           task.keyPath = prevKeyPath$jscomp$7;
@@ -4940,7 +5107,7 @@ function renderElement(request, task, keyPath, type, props, ref) {
         case REACT_LAZY_TYPE:
           var init = type._init;
           var Component = init(type._payload);
-          if (12 === request.status) throw null;
+          if (request.aborted) throw null;
           renderElement(request, task, keyPath, Component, props, ref);
           return;
       }
@@ -5024,8 +5191,8 @@ function retryNode(request, task) {
                           ">. The tree doesn't match so React will fallback to client rendering."
                       );
                     var childNodes = node$jscomp$0[2],
-                      childSlots = node$jscomp$0[3];
-                    name = task.node;
+                      childSlots = node$jscomp$0[3],
+                      currentNode = task.node;
                     task.replay = {
                       nodes: childNodes,
                       slots: childSlots,
@@ -5046,26 +5213,27 @@ function retryNode(request, task) {
                         "object" === typeof x &&
                         null !== x &&
                         (x === SuspenseException ||
-                          "function" === typeof x.then)
+                          "function" === typeof x.then ||
+                          "Maximum call stack size exceeded" === x.message)
                       )
                         throw (
-                          (task.node === name
+                          (task.node === currentNode
                             ? (task.replay = replay)
                             : childIndex.splice(node, 1),
                           x)
                         );
                       task.replay.pendingTasks--;
                       props = getThrownInfo(task.componentStack);
-                      key = request;
-                      request = task.blockedBoundary;
-                      type = x;
-                      props = logRecoverableError(key, type, props);
+                      currentNode = request;
+                      key = task.blockedBoundary;
+                      request = request.aborted ? request.fatalError : x;
+                      props = logRecoverableError(currentNode, request, props);
                       abortRemainingReplayNodes(
+                        currentNode,
                         key,
-                        request,
                         childNodes,
                         childSlots,
-                        type,
+                        request,
                         props
                       );
                     }
@@ -5078,27 +5246,27 @@ function retryNode(request, task) {
                           ">. The tree doesn't match so React will fallback to client rendering."
                       );
                     b: {
-                      replay = node$jscomp$0[5];
-                      type = node$jscomp$0[2];
-                      ref = node$jscomp$0[3];
-                      name =
+                      var id = node$jscomp$0[5];
+                      replay = node$jscomp$0[2];
+                      type = node$jscomp$0[3];
+                      ref =
                         null === node$jscomp$0[4] ? [] : node$jscomp$0[4][2];
                       node$jscomp$0 =
                         null === node$jscomp$0[4] ? null : node$jscomp$0[4][3];
-                      keyOrIndex = task.keyPath;
-                      var prevContext = task.formatContext,
-                        prevRow = task.row,
+                      name = task.keyPath;
+                      keyOrIndex = task.formatContext;
+                      var prevRow = task.row,
                         previousReplaySet = task.replay,
                         parentBoundary = task.blockedBoundary,
                         parentHoistableState = task.hoistableState,
                         content = props.children,
                         fallback = props.fallback,
-                        defer = !0 === props.defer;
-                      props = new Set();
+                        defer = !0 === props.defer,
+                        fallbackAbortSet = new Set();
                       defer = createSuspenseBoundary(
                         request,
                         task.row,
-                        props,
+                        fallbackAbortSet,
                         2 > task.formatContext.insertionMode
                           ? {
                               content: createPreambleState(),
@@ -5107,19 +5275,35 @@ function retryNode(request, task) {
                           : null,
                         defer
                       );
+                      if (enableSuspenseThrottleConfig) {
+                        var boundary = defer;
+                        props = getValidSuspenseThrottle(
+                          props.unstable_throttle
+                        );
+                        boundary.throttle = props;
+                      }
                       defer.parentFlushed = !0;
-                      defer.rootSegmentID = replay;
+                      defer.rootSegmentID = id;
+                      props = [key[0], "Suspense Fallback", key[2]];
+                      id = request.trackedPostpones;
+                      null !== id &&
+                        ((boundary = [props[1], props[2], [], null]),
+                        id.workingMap.set(props, boundary),
+                        (defer.tracked = {
+                          contentKeyPath: key,
+                          fallbackNode: boundary
+                        }));
                       task.blockedBoundary = defer;
                       task.hoistableState = defer.contentState;
                       task.keyPath = key;
                       task.formatContext = getSuspenseContentFormatContext(
                         request.resumableState,
-                        prevContext
+                        keyOrIndex
                       );
                       task.row = null;
                       task.replay = {
-                        nodes: type,
-                        slots: ref,
+                        nodes: replay,
+                        slots: type,
                         pendingTasks: 1
                       };
                       try {
@@ -5137,35 +5321,38 @@ function retryNode(request, task) {
                           request.completedBoundaries.push(defer);
                           break b;
                         }
-                      } catch (error) {
+                      } catch (thrownValue) {
                         (defer.status = 4),
-                          (childNodes = getThrownInfo(task.componentStack)),
-                          (childSlots = logRecoverableError(
+                          (childNodes = request.aborted
+                            ? request.fatalError
+                            : thrownValue),
+                          (childSlots = getThrownInfo(task.componentStack)),
+                          (currentNode = logRecoverableError(
                             request,
-                            error,
-                            childNodes
+                            childNodes,
+                            childSlots
                           )),
-                          (defer.errorDigest = childSlots),
+                          (defer.errorDigest = currentNode),
                           task.replay.pendingTasks--,
                           request.clientRenderedBoundaries.push(defer);
                       } finally {
                         (task.blockedBoundary = parentBoundary),
                           (task.hoistableState = parentHoistableState),
                           (task.replay = previousReplaySet),
-                          (task.keyPath = keyOrIndex),
-                          (task.formatContext = prevContext),
+                          (task.keyPath = name),
+                          (task.formatContext = keyOrIndex),
                           (task.row = prevRow);
                       }
                       childNodes = createReplayTask(
                         request,
                         null,
-                        { nodes: name, slots: node$jscomp$0, pendingTasks: 0 },
+                        { nodes: ref, slots: node$jscomp$0, pendingTasks: 0 },
                         fallback,
                         -1,
                         parentBoundary,
                         defer.fallbackState,
+                        fallbackAbortSet,
                         props,
-                        [key[0], "Suspense Fallback", key[2]],
                         getSuspenseFallbackFormatContext(
                           request.resumableState,
                           task.formatContext
@@ -5195,7 +5382,7 @@ function retryNode(request, task) {
         case REACT_LAZY_TYPE:
           childNodes = node._init;
           node = childNodes(node._payload);
-          if (12 === request.status) throw null;
+          if (request.aborted) throw null;
           renderNodeDestructive(request, task, node, childIndex);
           return;
       }
@@ -5203,22 +5390,33 @@ function retryNode(request, task) {
         renderChildrenArray(request, task, node, childIndex);
         return;
       }
-      if ((childNodes = getIteratorFn(node)))
-        if ((childNodes = childNodes.call(node))) {
+      if ((childNodes = getIteratorFn(node))) {
+        childNodes = childNodes.call(node);
+        if (request.aborted) throw null;
+        if (childNodes) {
           node = childNodes.next();
+          if (request.aborted) throw null;
           if (!node.done) {
             childSlots = [];
-            do childSlots.push(node.value), (node = childNodes.next());
+            do
+              if (
+                (childSlots.push(node.value),
+                (node = childNodes.next()),
+                request.aborted)
+              )
+                throw null;
             while (!node.done);
             renderChildrenArray(request, task, childSlots, childIndex);
           }
           return;
         }
-      if ("function" === typeof node.then)
-        return (
-          (task.thenableState = null),
-          renderNodeDestructive(request, task, unwrapThenable(node), childIndex)
-        );
+      }
+      if ("function" === typeof node.then) {
+        task.thenableState = null;
+        node = unwrapThenable(node);
+        if (request.aborted) throw null;
+        return renderNodeDestructive(request, task, node, childIndex);
+      }
       if (node.$$typeof === REACT_CONTEXT_TYPE)
         return renderNodeDestructive(
           request,
@@ -5287,17 +5485,18 @@ function renderChildrenArray(request, task, children, childIndex) {
           )
             throw x;
           task.replay.pendingTasks--;
-          children = getThrownInfo(task.componentStack);
-          var boundary = task.blockedBoundary,
-            error = x;
-          children = logRecoverableError(request, error, children);
+          var thrownInfo = getThrownInfo(task.componentStack);
+          children = request;
+          var boundary = task.blockedBoundary;
+          request = request.aborted ? request.fatalError : x;
+          thrownInfo = logRecoverableError(children, request, thrownInfo);
           abortRemainingReplayNodes(
-            request,
+            children,
             boundary,
             childIndex,
             node,
-            error,
-            children
+            request,
+            thrownInfo
           );
         }
         task.replay = replay;
@@ -5335,7 +5534,8 @@ function renderChildrenArray(request, task, children, childIndex) {
 }
 function trackPostponedBoundary(request, trackedPostpones, boundary) {
   boundary.status = 5;
-  boundary.rootSegmentID = request.nextSegmentId++;
+  -1 === boundary.rootSegmentID &&
+    (boundary.rootSegmentID = request.nextSegmentId++);
   var tracked = boundary.tracked;
   if (null === tracked)
     throw Error(
@@ -5515,7 +5715,7 @@ function renderNode(request, task, node, childIndex) {
           thrownValue === SuspenseException
             ? getSuspendedThenable()
             : thrownValue),
-        12 !== request.status && "object" === typeof node && null !== node)
+        !request.aborted && "object" === typeof node && null !== node)
       ) {
         if ("function" === typeof node.then) {
           childIndex =
@@ -5523,7 +5723,7 @@ function renderNode(request, task, node, childIndex) {
               ? getThenableStateAfterSuspending()
               : null;
           request = spawnNewSuspendedReplayTask(request, task, childIndex).ping;
-          node.then(request, request);
+          node.then(request.resolve, request.reject);
           task.formatContext = previousFormatContext;
           task.context = previousContext;
           task.keyPath = previousKeyPath;
@@ -5556,25 +5756,46 @@ function renderNode(request, task, node, childIndex) {
       chunkLength = segment.chunks.length;
     try {
       return renderNodeDestructive(request, task, node, childIndex);
-    } catch (thrownValue$64) {
+    } catch (thrownValue$67) {
       if (
         (resetHooksState(),
         (segment.children.length = childrenLength),
         (segment.chunks.length = chunkLength),
         (node =
-          thrownValue$64 === SuspenseException
+          thrownValue$67 === SuspenseException
             ? getSuspendedThenable()
-            : thrownValue$64),
-        12 !== request.status && "object" === typeof node && null !== node)
+            : thrownValue$67),
+        request.aborted)
       ) {
+        if (
+          null !== request.trackedPostpones &&
+          null !== task.blockedBoundary
+        ) {
+          segment =
+            thrownValue$67 === SuspenseException
+              ? getThenableStateAfterSuspending()
+              : null;
+          segment = spawnNewSuspendedRenderTask(request, task, segment);
+          abortTask(segment, request);
+          segment.abortSet.delete(segment);
+          finishAbortedTask(segment, request, request.fatalError);
+          task.formatContext = previousFormatContext;
+          task.context = previousContext;
+          task.keyPath = previousKeyPath;
+          task.treeContext = previousTreeContext;
+          task.componentStack = previousComponentStack;
+          switchContext(previousContext);
+          return;
+        }
+      } else if ("object" === typeof node && null !== node) {
         if ("function" === typeof node.then) {
           segment = node;
           node =
-            thrownValue$64 === SuspenseException
+            thrownValue$67 === SuspenseException
               ? getThenableStateAfterSuspending()
               : null;
           request = spawnNewSuspendedRenderTask(request, task, node).ping;
-          segment.then(request, request);
+          segment.then(request.resolve, request.reject);
           task.formatContext = previousFormatContext;
           task.context = previousContext;
           task.keyPath = previousKeyPath;
@@ -5585,7 +5806,7 @@ function renderNode(request, task, node, childIndex) {
         }
         if ("Maximum call stack size exceeded" === node.message) {
           segment =
-            thrownValue$64 === SuspenseException
+            thrownValue$67 === SuspenseException
               ? getThenableStateAfterSuspending()
               : null;
           segment = spawnNewSuspendedRenderTask(request, task, segment);
@@ -5666,78 +5887,104 @@ function abortRemainingReplayNodes(
     if ("object" === typeof slots) for (var index in slots) delete slots[index];
   }
 }
-function abortTask(task, request, error) {
-  var boundary = task.blockedBoundary,
-    segment = task.blockedSegment;
-  if (null !== segment) {
-    if (6 === segment.status) return;
-    segment.status = 3;
+function abortTask(task, request) {
+  if (task !== request.currentTask) {
+    var boundary = task.blockedBoundary;
+    task = task.blockedSegment;
+    null !== task && (task.status = 3);
+    null !== boundary &&
+      boundary.fallbackAbortableTasks.forEach(function (fallbackTask) {
+        return abortTask(fallbackTask, request);
+      });
   }
-  var errorInfo = getThrownInfo(task.componentStack);
-  if (null === boundary) {
-    if (13 !== request.status && 14 !== request.status) {
-      boundary = task.replay;
+}
+function finishAbortedTask(task, request, error) {
+  if (task !== request.currentTask) {
+    var boundary = task.blockedBoundary,
+      segment = task.blockedSegment;
+    if (null === segment || 3 === segment.status) {
+      var errorInfo = getThrownInfo(task.componentStack),
+        isRecoverableReason = isRecoverableError(error);
       if (null === boundary) {
-        null !== request.trackedPostpones && null !== segment
-          ? ((boundary = request.trackedPostpones),
-            logRecoverableError(request, error, errorInfo),
-            trackPostpone(request, boundary, task, segment),
-            finishedTask(request, null, task.row, segment))
-          : (logRecoverableError(request, error, errorInfo),
-            fatalError(request, error));
-        return;
+        boundary = task.replay;
+        if (null === boundary) {
+          isRecoverableReason ||
+          null === request.trackedPostpones ||
+          null === segment
+            ? isRecoverableReason
+              ? ((task = cloneRecoverableErrorAsFatal(error)),
+                logRecoverableError(request, task, errorInfo),
+                12 !== request.status &&
+                  13 !== request.status &&
+                  fatalError(request, task))
+              : (logRecoverableError(request, error, errorInfo),
+                12 !== request.status &&
+                  13 !== request.status &&
+                  fatalError(request, error))
+            : ((boundary = request.trackedPostpones),
+              logRecoverableError(request, error, errorInfo),
+              trackPostpone(request, boundary, task, segment),
+              finishedTask(request, null, task.row, segment));
+          return;
+        }
+        12 !== request.status &&
+          13 !== request.status &&
+          (boundary.pendingTasks--,
+          0 === boundary.pendingTasks &&
+            0 < boundary.nodes.length &&
+            ((errorInfo = logRecoverableError(request, error, errorInfo)),
+            abortRemainingReplayNodes(
+              request,
+              null,
+              boundary.nodes,
+              boundary.slots,
+              error,
+              errorInfo
+            )),
+          request.pendingRootTasks--,
+          0 === request.pendingRootTasks && completeShell(request));
+      } else {
+        var trackedPostpones$68 = request.trackedPostpones;
+        if (4 !== boundary.status) {
+          if (
+            !isRecoverableReason &&
+            null !== trackedPostpones$68 &&
+            null !== segment
+          )
+            return (
+              logRecoverableError(request, error, errorInfo),
+              trackPostpone(request, trackedPostpones$68, task, segment),
+              boundary.fallbackAbortableTasks.forEach(function (fallbackTask) {
+                return finishAbortedTask(fallbackTask, request, error);
+              }),
+              boundary.fallbackAbortableTasks.clear(),
+              finishedTask(request, boundary, task.row, segment)
+            );
+          boundary.status = 4;
+          errorInfo = logRecoverableError(request, error, errorInfo);
+          boundary.errorDigest = errorInfo;
+          untrackBoundary(request, boundary);
+          boundary.parentFlushed &&
+            request.clientRenderedBoundaries.push(boundary);
+        }
+        boundary.pendingTasks--;
+        errorInfo = boundary.row;
+        null !== errorInfo &&
+          0 === --errorInfo.pendingTasks &&
+          finishSuspenseListRow(request, errorInfo);
+        boundary.fallbackAbortableTasks.forEach(function (fallbackTask) {
+          return finishAbortedTask(fallbackTask, request, error);
+        });
+        boundary.fallbackAbortableTasks.clear();
       }
-      boundary.pendingTasks--;
-      0 === boundary.pendingTasks &&
-        0 < boundary.nodes.length &&
-        ((segment = logRecoverableError(request, error, errorInfo)),
-        abortRemainingReplayNodes(
-          request,
-          null,
-          boundary.nodes,
-          boundary.slots,
-          error,
-          segment
-        ));
-      request.pendingRootTasks--;
-      0 === request.pendingRootTasks && completeShell(request);
+      task = task.row;
+      null !== task &&
+        0 === --task.pendingTasks &&
+        finishSuspenseListRow(request, task);
+      request.allPendingTasks--;
+      0 === request.allPendingTasks && completeAll(request);
     }
-  } else {
-    var trackedPostpones$65 = request.trackedPostpones;
-    if (4 !== boundary.status) {
-      if (null !== trackedPostpones$65 && null !== segment)
-        return (
-          logRecoverableError(request, error, errorInfo),
-          trackPostpone(request, trackedPostpones$65, task, segment),
-          boundary.fallbackAbortableTasks.forEach(function (fallbackTask) {
-            return abortTask(fallbackTask, request, error);
-          }),
-          boundary.fallbackAbortableTasks.clear(),
-          finishedTask(request, boundary, task.row, segment)
-        );
-      boundary.status = 4;
-      segment = logRecoverableError(request, error, errorInfo);
-      boundary.status = 4;
-      boundary.errorDigest = segment;
-      untrackBoundary(request, boundary);
-      boundary.parentFlushed && request.clientRenderedBoundaries.push(boundary);
-    }
-    boundary.pendingTasks--;
-    segment = boundary.row;
-    null !== segment &&
-      0 === --segment.pendingTasks &&
-      finishSuspenseListRow(request, segment);
-    boundary.fallbackAbortableTasks.forEach(function (fallbackTask) {
-      return abortTask(fallbackTask, request, error);
-    });
-    boundary.fallbackAbortableTasks.clear();
   }
-  task = task.row;
-  null !== task &&
-    0 === --task.pendingTasks &&
-    finishSuspenseListRow(request, task);
-  request.allPendingTasks--;
-  0 === request.allPendingTasks && completeAll(request);
 }
 function safelyEmitEarlyPreloads(request, shellComplete) {
   try {
@@ -5803,7 +6050,6 @@ function safelyEmitEarlyPreloads(request, shellComplete) {
 function completeShell(request) {
   null === request.trackedPostpones && safelyEmitEarlyPreloads(request, !0);
   null === request.trackedPostpones && preparePreamble(request);
-  request.onShellError = noop;
   request = request.onShellReady;
   request();
 }
@@ -5859,18 +6105,23 @@ function finishedTask(request, boundary, row, segment) {
           segment.parentFlushed &&
           (1 === segment.status || 3 === segment.status) &&
           queueCompletedSegment(boundary, segment),
-        boundary.parentFlushed && request.completedBoundaries.push(boundary),
+        boundary.parentFlushed &&
+          (5 === boundary.status
+            ? request.partialBoundaries.push(boundary)
+            : request.completedBoundaries.push(boundary)),
         1 === boundary.status)
       )
         (row = boundary.row),
           null !== row &&
             hoistHoistables(row.hoistables, boundary.contentState),
           isEligibleForOutlining(request, boundary) ||
-            (boundary.fallbackAbortableTasks.forEach(abortTaskSoft, request),
+            (request.allPendingTasks++,
+            boundary.fallbackAbortableTasks.forEach(abortTaskSoft, request),
             boundary.fallbackAbortableTasks.clear(),
             null !== row &&
               0 === --row.pendingTasks &&
-              finishSuspenseListRow(request, row)),
+              finishSuspenseListRow(request, row),
+            request.allPendingTasks--),
           0 === request.pendingRootTasks &&
             null === request.trackedPostpones &&
             null !== boundary.preamble &&
@@ -5897,8 +6148,10 @@ function finishedTask(request, boundary, row, segment) {
                 finishedTask(request, postponedBoundary, null, null);
               }
           }
+          request.allPendingTasks++;
           0 === --boundary.pendingTasks &&
             finishSuspenseListRow(request, boundary);
+          request.allPendingTasks--;
         }
       }
     else
@@ -6049,7 +6302,7 @@ function flushSegment(request, destination, segment, hoistableState) {
     boundary = boundary.errorDigest;
     writeChunkAndReturn(destination, "\x3c!--$!--\x3e");
     writeChunk(destination, "<template");
-    boundary &&
+    null != boundary &&
       (writeChunk(destination, ' data-dgst="'),
       writeChunk(destination, escapeTextForBrowser(boundary)),
       writeChunk(destination, '"'));
@@ -6135,76 +6388,90 @@ function flushCompletedBoundary(request, destination, boundary) {
   );
   completedSegments = request.resumableState;
   request = request.renderState;
-  i = boundary.rootSegmentID;
-  boundary = boundary.contentState;
-  var requiresStyleInsertion = request.stylesToHoist,
+  var id = boundary.rootSegmentID;
+  i = boundary.contentState;
+  var boundaryThrottle = enableSuspenseThrottleConfig
+      ? boundary.throttle
+      : null,
+    requiresStyleInsertion = request.stylesToHoist,
     requiresViewTransitions =
       enableViewTransition && 0 !== (completedSegments.instructions & 128);
   request.stylesToHoist = !1;
-  var scriptFormat = 0 === completedSegments.streamingFormat;
-  scriptFormat
+  (boundary = 0 === completedSegments.streamingFormat)
     ? (writeChunk(destination, request.startInlineScript),
       writeChunk(destination, ">"),
+      enableSuspenseThrottleConfig &&
+        void 0 !== completedSegments.suspenseThrottle &&
+        0 === (completedSegments.instructions & 2) &&
+        writeChunk(
+          destination,
+          "$RG=" + completedSegments.suspenseThrottle + ";"
+        ),
       requiresStyleInsertion
         ? (0 === (completedSegments.instructions & 4) &&
             ((completedSegments.instructions |= 4),
             writeChunk(
               destination,
-              '$RX=function(b,c,d,e,f){var a=document.getElementById(b);a&&(b=a.previousSibling,b.data="$!",a=a.dataset,c&&(a.dgst=c),d&&(a.msg=d),e&&(a.stck=e),f&&(a.cstck=f),b._reactRetry&&b._reactRetry())};'
+              '$RX=function(b,c,d,e,f){var a=document.getElementById(b);a&&(b=a.previousSibling,b.data="$!",a=a.dataset,null!=c&&(a.dgst=c),d&&(a.msg=d),e&&(a.stck=e),f&&(a.cstck=f),b._reactRetry&&b._reactRetry())};'
             )),
           0 === (completedSegments.instructions & 2) &&
             ((completedSegments.instructions |= 2),
-            writeChunk(
-              destination,
-              '$RB=[];$RV=function(a){$RT=performance.now();for(var b=0;b<a.length;b+=2){var c=a[b],e=a[b+1];null!==e.parentNode&&e.parentNode.removeChild(e);var f=c.parentNode;if(f){var g=c.previousSibling,h=0;do{if(c&&8===c.nodeType){var d=c.data;if("/$"===d||"/&"===d)if(0===h)break;else h--;else"$"!==d&&"$?"!==d&&"$~"!==d&&"$!"!==d&&"&"!==d||h++}d=c.nextSibling;f.removeChild(c);c=d}while(c);for(;e.firstChild;)f.insertBefore(e.firstChild,c);g.data="$";g._reactRetry&&requestAnimationFrame(g._reactRetry)}}a.length=0};\n$RC=function(a,b){if(b=document.getElementById(b))(a=document.getElementById(a))?(a.previousSibling.data="$~",$RB.push(a,b),2===$RB.length&&("number"!==typeof $RT?requestAnimationFrame($RV.bind(null,$RB)):(a=performance.now(),setTimeout($RV.bind(null,$RB),2300>a&&2E3<a?2300-a:$RT+300-a)))):b.parentNode.removeChild(b)};'
-            )),
+            writeChunk(destination, completeBoundaryScriptFunctionOnly)),
           requiresViewTransitions &&
             0 === (completedSegments.instructions & 256) &&
             ((completedSegments.instructions |= 256),
             writeChunk(
               destination,
-              '$RV=function(A,g){function k(a,b){var e=a.getAttribute(b);e&&(b=a.style,l.push(a,b.viewTransitionName,b.viewTransitionClass),"auto"!==e&&(b.viewTransitionClass=e),(a=a.getAttribute("vt-name"))||(a="_T_"+K++ +"_"),a=CSS.escape(a)!==a?"r-"+btoa(a).replace(/=/g,""):a,b.viewTransitionName=a,B=!0)}var B=!1,K=0,l=[];try{var f=document.__reactViewTransition;if(f){f.finished.finally($RV.bind(null,g));return}var m=new Map;for(f=1;f<g.length;f+=2)for(var h=g[f].querySelectorAll("[vt-share]"),d=0;d<h.length;d++){var c=h[d];m.set(c.getAttribute("vt-name"),c)}var u=[];for(h=0;h<g.length;h+=2){var C=g[h],x=C.parentNode;if(x){var v=x.getBoundingClientRect();if(v.left||v.top||v.width||v.height){c=C;for(f=0;c;){if(8===c.nodeType){var r=c.data;if("/$"===r)if(0===f)break;else f--;else"$"!==r&&"$?"!==r&&"$~"!==r&&"$!"!==r||f++}else if(1===c.nodeType){d=c;var D=d.getAttribute("vt-name"),y=m.get(D);k(d,y?"vt-share":"vt-exit");y&&(k(y,"vt-share"),m.set(D,null));var E=d.querySelectorAll("[vt-share]");\nfor(d=0;d<E.length;d++){var F=E[d],G=F.getAttribute("vt-name"),H=m.get(G);H&&(k(F,"vt-share"),k(H,"vt-share"),m.set(G,null))}}c=c.nextSibling}for(var I=g[h+1],t=I.firstElementChild;t;)null!==m.get(t.getAttribute("vt-name"))&&k(t,"vt-enter"),t=t.nextElementSibling;c=x;do for(var n=c.firstElementChild;n;){var J=n.getAttribute("vt-update");J&&"none"!==J&&!l.includes(n)&&k(n,"vt-update");n=n.nextElementSibling}while((c=c.parentNode)&&1===c.nodeType&&"none"!==c.getAttribute("vt-update"));u.push.apply(u,\nI.querySelectorAll(\'img[src]:not([loading="lazy"])\'))}}}if(B){var z=document.__reactViewTransition=document.startViewTransition({update:function(){A(g);for(var a=[document.documentElement.clientHeight,document.fonts.ready],b={},e=0;e<u.length;b={g:b.g},e++)if(b.g=u[e],!b.g.complete){var p=b.g.getBoundingClientRect();0<p.bottom&&0<p.right&&p.top<window.innerHeight&&p.left<window.innerWidth&&(p=new Promise(function(w){return function(q){w.g.addEventListener("load",q);w.g.addEventListener("error",q)}}(b)),\na.push(p))}return Promise.race([Promise.all(a),new Promise(function(w){var q=performance.now();setTimeout(w,2300>q&&2E3<q?2300-q:500)})])},types:[]});z.ready.finally(function(){for(var a=l.length-3;0<=a;a-=3){var b=l[a],e=b.style;e.viewTransitionName=l[a+1];e.viewTransitionClass=l[a+1];""===b.getAttribute("style")&&b.removeAttribute("style")}});z.finished.finally(function(){document.__reactViewTransition===z&&(document.__reactViewTransition=null)});$RB=[];return}}catch(a){}A(g)}.bind(null,\n$RV);'
+              '$RV=function(B,g){function h(a,c){var e=a.getAttribute(c);e&&(c=a.style,l.push(a,c.viewTransitionName,c.viewTransitionClass),"auto"!==e&&(c.viewTransitionClass=e),(a=a.getAttribute("vt-name"))||(a="_T_"+N++ +"_"),a=CSS.escape(a)!==a?"r-"+btoa(a).replace(/=/g,""):a,c.viewTransitionName=a,C=!0)}var C=!1,N=0,l=[];try{var f=document.__reactViewTransition;if(f){f.finished.finally($RV.bind(null,g));return}var m=new Map;for(f=1;f<g.length;f+=2)for(var k=g[f].querySelectorAll("[vt-share]"),d=0;d<k.length;d++){var b=k[d];m.set(b.getAttribute("vt-name"),b)}var u=[];for(k=0;k<g.length;k+=2){var D=g[k],x=D.parentNode;if(x){var v=x.getBoundingClientRect();if(v.left||v.top||v.width||v.height){b=D;for(f=0;b;){if(8===b.nodeType){var t=b.data;if("/$"===t)if(0===f)break;else f--;else"$"!==t&&"$?"!==t&&"$~"!==t&&"$!"!==t||f++}else if(1===b.nodeType){d=b;var E=d.getAttribute("vt-name"),y=m.get(E);h(d,y?"vt-share":"vt-exit");y&&(h(y,"vt-share"),m.set(E,null));for(var F=d.querySelectorAll("[vt-share]"),\nz=0;z<F.length;z++){var G=F[z],H=G.getAttribute("vt-name"),I=m.get(H);I&&(h(G,"vt-share"),h(I,"vt-share"),m.set(H,null))}var J=d.querySelectorAll("[vt-parent-exit]");for(d=0;d<J.length;d++)h(J[d],"vt-parent-exit")}b=b.nextSibling}for(var K=g[k+1],n=K.firstElementChild;n;){null!==m.get(n.getAttribute("vt-name"))&&h(n,"vt-enter");var L=n.querySelectorAll("[vt-parent-enter]");for(b=0;b<L.length;b++)h(L[b],"vt-parent-enter");n=n.nextElementSibling}b=x;do for(var p=b.firstElementChild;p;){var M=p.getAttribute("vt-update");\nM&&"none"!==M&&!l.includes(p)&&h(p,"vt-update");p=p.nextElementSibling}while((b=b.parentNode)&&1===b.nodeType&&"none"!==b.getAttribute("vt-update"));u.push.apply(u,K.querySelectorAll(\'img[src]:not([loading="lazy"])\'))}}}if(C){var A=document.__reactViewTransition=document.startViewTransition({update:function(){B(g);for(var a=[document.documentElement.clientHeight,document.fonts.ready],c={},e=0;e<u.length;c={g:c.g},e++)if(c.g=u[e],!c.g.complete){var q=c.g.getBoundingClientRect();0<q.bottom&&0<q.right&&\nq.top<window.innerHeight&&q.left<window.innerWidth&&(q=new Promise(function(w){return function(r){w.g.addEventListener("load",r);w.g.addEventListener("error",r)}}(c)),a.push(q))}return Promise.race([Promise.all(a),new Promise(function(w){var r=performance.now();setTimeout(w,2300>r&&2E3<r?2300-r:500)})])},types:[]});A.ready.finally(function(){for(var a=l.length-3;0<=a;a-=3){var c=l[a],e=c.style;e.viewTransitionName=l[a+1];e.viewTransitionClass=l[a+1];""===c.getAttribute("style")&&c.removeAttribute("style")}});\nA.finished.finally(function(){document.__reactViewTransition===A&&(document.__reactViewTransition=null)});$RB=[];return}}catch(a){}B(g)}.bind(null,$RV);'
             )),
           0 === (completedSegments.instructions & 8)
             ? ((completedSegments.instructions |= 8),
               writeChunk(
                 destination,
-                '$RM=new Map;$RR=function(n,w,p){function u(q){this._p=null;q()}for(var r=new Map,t=document,h,b,e=t.querySelectorAll("link[data-precedence],style[data-precedence]"),v=[],k=0;b=e[k++];)"not all"===b.getAttribute("media")?v.push(b):("LINK"===b.tagName&&$RM.set(b.getAttribute("href"),b),r.set(b.dataset.precedence,h=b));e=0;b=[];var l,a;for(k=!0;;){if(k){var f=p[e++];if(!f){k=!1;e=0;continue}var c=!1,m=0;var d=f[m++];if(a=$RM.get(d)){var g=a._p;c=!0}else{a=t.createElement("link");a.href=d;a.rel=\n"stylesheet";for(a.dataset.precedence=l=f[m++];g=f[m++];)a.setAttribute(g,f[m++]);g=a._p=new Promise(function(q,x){a.onload=u.bind(a,q);a.onerror=u.bind(a,x)});$RM.set(d,a)}d=a.getAttribute("media");!g||d&&!matchMedia(d).matches||b.push(g);if(c)continue}else{a=v[e++];if(!a)break;l=a.getAttribute("data-precedence");a.removeAttribute("media")}c=r.get(l)||h;c===h&&(h=a);r.set(l,a);c?c.parentNode.insertBefore(a,c.nextSibling):(c=t.head,c.insertBefore(a,c.firstChild))}if(p=document.getElementById(n))p.previousSibling.data=\n"$~";Promise.all(b).then($RC.bind(null,n,w),$RX.bind(null,n,"CSS failed to load"))};$RR("'
+                completeBoundaryWithStylesScript1FullPartial
               ))
             : writeChunk(destination, '$RR("'))
         : (0 === (completedSegments.instructions & 2) &&
             ((completedSegments.instructions |= 2),
-            writeChunk(
-              destination,
-              '$RB=[];$RV=function(a){$RT=performance.now();for(var b=0;b<a.length;b+=2){var c=a[b],e=a[b+1];null!==e.parentNode&&e.parentNode.removeChild(e);var f=c.parentNode;if(f){var g=c.previousSibling,h=0;do{if(c&&8===c.nodeType){var d=c.data;if("/$"===d||"/&"===d)if(0===h)break;else h--;else"$"!==d&&"$?"!==d&&"$~"!==d&&"$!"!==d&&"&"!==d||h++}d=c.nextSibling;f.removeChild(c);c=d}while(c);for(;e.firstChild;)f.insertBefore(e.firstChild,c);g.data="$";g._reactRetry&&requestAnimationFrame(g._reactRetry)}}a.length=0};\n$RC=function(a,b){if(b=document.getElementById(b))(a=document.getElementById(a))?(a.previousSibling.data="$~",$RB.push(a,b),2===$RB.length&&("number"!==typeof $RT?requestAnimationFrame($RV.bind(null,$RB)):(a=performance.now(),setTimeout($RV.bind(null,$RB),2300>a&&2E3<a?2300-a:$RT+300-a)))):b.parentNode.removeChild(b)};'
-            )),
+            writeChunk(destination, completeBoundaryScriptFunctionOnly)),
           requiresViewTransitions &&
             0 === (completedSegments.instructions & 256) &&
             ((completedSegments.instructions |= 256),
             writeChunk(
               destination,
-              '$RV=function(A,g){function k(a,b){var e=a.getAttribute(b);e&&(b=a.style,l.push(a,b.viewTransitionName,b.viewTransitionClass),"auto"!==e&&(b.viewTransitionClass=e),(a=a.getAttribute("vt-name"))||(a="_T_"+K++ +"_"),a=CSS.escape(a)!==a?"r-"+btoa(a).replace(/=/g,""):a,b.viewTransitionName=a,B=!0)}var B=!1,K=0,l=[];try{var f=document.__reactViewTransition;if(f){f.finished.finally($RV.bind(null,g));return}var m=new Map;for(f=1;f<g.length;f+=2)for(var h=g[f].querySelectorAll("[vt-share]"),d=0;d<h.length;d++){var c=h[d];m.set(c.getAttribute("vt-name"),c)}var u=[];for(h=0;h<g.length;h+=2){var C=g[h],x=C.parentNode;if(x){var v=x.getBoundingClientRect();if(v.left||v.top||v.width||v.height){c=C;for(f=0;c;){if(8===c.nodeType){var r=c.data;if("/$"===r)if(0===f)break;else f--;else"$"!==r&&"$?"!==r&&"$~"!==r&&"$!"!==r||f++}else if(1===c.nodeType){d=c;var D=d.getAttribute("vt-name"),y=m.get(D);k(d,y?"vt-share":"vt-exit");y&&(k(y,"vt-share"),m.set(D,null));var E=d.querySelectorAll("[vt-share]");\nfor(d=0;d<E.length;d++){var F=E[d],G=F.getAttribute("vt-name"),H=m.get(G);H&&(k(F,"vt-share"),k(H,"vt-share"),m.set(G,null))}}c=c.nextSibling}for(var I=g[h+1],t=I.firstElementChild;t;)null!==m.get(t.getAttribute("vt-name"))&&k(t,"vt-enter"),t=t.nextElementSibling;c=x;do for(var n=c.firstElementChild;n;){var J=n.getAttribute("vt-update");J&&"none"!==J&&!l.includes(n)&&k(n,"vt-update");n=n.nextElementSibling}while((c=c.parentNode)&&1===c.nodeType&&"none"!==c.getAttribute("vt-update"));u.push.apply(u,\nI.querySelectorAll(\'img[src]:not([loading="lazy"])\'))}}}if(B){var z=document.__reactViewTransition=document.startViewTransition({update:function(){A(g);for(var a=[document.documentElement.clientHeight,document.fonts.ready],b={},e=0;e<u.length;b={g:b.g},e++)if(b.g=u[e],!b.g.complete){var p=b.g.getBoundingClientRect();0<p.bottom&&0<p.right&&p.top<window.innerHeight&&p.left<window.innerWidth&&(p=new Promise(function(w){return function(q){w.g.addEventListener("load",q);w.g.addEventListener("error",q)}}(b)),\na.push(p))}return Promise.race([Promise.all(a),new Promise(function(w){var q=performance.now();setTimeout(w,2300>q&&2E3<q?2300-q:500)})])},types:[]});z.ready.finally(function(){for(var a=l.length-3;0<=a;a-=3){var b=l[a],e=b.style;e.viewTransitionName=l[a+1];e.viewTransitionClass=l[a+1];""===b.getAttribute("style")&&b.removeAttribute("style")}});z.finished.finally(function(){document.__reactViewTransition===z&&(document.__reactViewTransition=null)});$RB=[];return}}catch(a){}A(g)}.bind(null,\n$RV);'
+              '$RV=function(B,g){function h(a,c){var e=a.getAttribute(c);e&&(c=a.style,l.push(a,c.viewTransitionName,c.viewTransitionClass),"auto"!==e&&(c.viewTransitionClass=e),(a=a.getAttribute("vt-name"))||(a="_T_"+N++ +"_"),a=CSS.escape(a)!==a?"r-"+btoa(a).replace(/=/g,""):a,c.viewTransitionName=a,C=!0)}var C=!1,N=0,l=[];try{var f=document.__reactViewTransition;if(f){f.finished.finally($RV.bind(null,g));return}var m=new Map;for(f=1;f<g.length;f+=2)for(var k=g[f].querySelectorAll("[vt-share]"),d=0;d<k.length;d++){var b=k[d];m.set(b.getAttribute("vt-name"),b)}var u=[];for(k=0;k<g.length;k+=2){var D=g[k],x=D.parentNode;if(x){var v=x.getBoundingClientRect();if(v.left||v.top||v.width||v.height){b=D;for(f=0;b;){if(8===b.nodeType){var t=b.data;if("/$"===t)if(0===f)break;else f--;else"$"!==t&&"$?"!==t&&"$~"!==t&&"$!"!==t||f++}else if(1===b.nodeType){d=b;var E=d.getAttribute("vt-name"),y=m.get(E);h(d,y?"vt-share":"vt-exit");y&&(h(y,"vt-share"),m.set(E,null));for(var F=d.querySelectorAll("[vt-share]"),\nz=0;z<F.length;z++){var G=F[z],H=G.getAttribute("vt-name"),I=m.get(H);I&&(h(G,"vt-share"),h(I,"vt-share"),m.set(H,null))}var J=d.querySelectorAll("[vt-parent-exit]");for(d=0;d<J.length;d++)h(J[d],"vt-parent-exit")}b=b.nextSibling}for(var K=g[k+1],n=K.firstElementChild;n;){null!==m.get(n.getAttribute("vt-name"))&&h(n,"vt-enter");var L=n.querySelectorAll("[vt-parent-enter]");for(b=0;b<L.length;b++)h(L[b],"vt-parent-enter");n=n.nextElementSibling}b=x;do for(var p=b.firstElementChild;p;){var M=p.getAttribute("vt-update");\nM&&"none"!==M&&!l.includes(p)&&h(p,"vt-update");p=p.nextElementSibling}while((b=b.parentNode)&&1===b.nodeType&&"none"!==b.getAttribute("vt-update"));u.push.apply(u,K.querySelectorAll(\'img[src]:not([loading="lazy"])\'))}}}if(C){var A=document.__reactViewTransition=document.startViewTransition({update:function(){B(g);for(var a=[document.documentElement.clientHeight,document.fonts.ready],c={},e=0;e<u.length;c={g:c.g},e++)if(c.g=u[e],!c.g.complete){var q=c.g.getBoundingClientRect();0<q.bottom&&0<q.right&&\nq.top<window.innerHeight&&q.left<window.innerWidth&&(q=new Promise(function(w){return function(r){w.g.addEventListener("load",r);w.g.addEventListener("error",r)}}(c)),a.push(q))}return Promise.race([Promise.all(a),new Promise(function(w){var r=performance.now();setTimeout(w,2300>r&&2E3<r?2300-r:500)})])},types:[]});A.ready.finally(function(){for(var a=l.length-3;0<=a;a-=3){var c=l[a],e=c.style;e.viewTransitionName=l[a+1];e.viewTransitionClass=l[a+1];""===c.getAttribute("style")&&c.removeAttribute("style")}});\nA.finished.finally(function(){document.__reactViewTransition===A&&(document.__reactViewTransition=null)});$RB=[];return}}catch(a){}B(g)}.bind(null,$RV);'
             )),
           writeChunk(destination, '$RC("')))
     : requiresStyleInsertion
       ? writeChunk(destination, '<template data-rri="" data-bid="')
       : writeChunk(destination, '<template data-rci="" data-bid="');
-  completedSegments = i.toString(16);
+  id = id.toString(16);
   writeChunk(destination, request.boundaryPrefix);
-  writeChunk(destination, completedSegments);
-  scriptFormat
+  writeChunk(destination, id);
+  boundary
     ? writeChunk(destination, '","')
     : writeChunk(destination, '" data-sid="');
   writeChunk(destination, request.segmentPrefix);
-  writeChunk(destination, completedSegments);
+  writeChunk(destination, id);
   requiresStyleInsertion
-    ? scriptFormat
+    ? boundary
       ? (writeChunk(destination, '",'),
-        writeStyleResourceDependenciesInJS(destination, boundary))
+        writeStyleResourceDependenciesInJS(destination, i))
       : (writeChunk(destination, '" data-sty="'),
-        writeStyleResourceDependenciesInAttr(destination, boundary))
-    : scriptFormat && writeChunk(destination, '"');
-  completedSegments = scriptFormat
+        writeStyleResourceDependenciesInAttr(destination, i))
+    : boundary && writeChunk(destination, '"');
+  enableSuspenseThrottleConfig &&
+    ((completedSegments = boundary
+      ? boundaryThrottle
+      : null != boundaryThrottle
+        ? boundaryThrottle
+        : completedSegments.suspenseThrottle),
+    null != completedSegments &&
+      writeChunk(
+        destination,
+        (boundary ? "," : '" data-thr="') + completedSegments
+      ));
+  completedSegments = boundary
     ? writeChunkAndReturn(destination, ")\x3c/script>")
     : writeChunkAndReturn(destination, '"></template>');
   return writeBootstrap(destination, request) && completedSegments;
@@ -6447,23 +6714,25 @@ function flushCompletedQueues(request, destination) {
             0 === (resumableState$jscomp$1.instructions & 4)
               ? ((resumableState$jscomp$1.instructions |= 4),
                 (renderState$jscomp$1.buffer +=
-                  '$RX=function(b,c,d,e,f){var a=document.getElementById(b);a&&(b=a.previousSibling,b.data="$!",a=a.dataset,c&&(a.dgst=c),d&&(a.msg=d),e&&(a.stck=e),f&&(a.cstck=f),b._reactRetry&&b._reactRetry())};;$RX("'))
+                  '$RX=function(b,c,d,e,f){var a=document.getElementById(b);a&&(b=a.previousSibling,b.data="$!",a=a.dataset,null!=c&&(a.dgst=c),d&&(a.msg=d),e&&(a.stck=e),f&&(a.cstck=f),b._reactRetry&&b._reactRetry())};;$RX("'))
               : (renderState$jscomp$1.buffer += '$RX("'))
           : (renderState$jscomp$1.buffer += '<template data-rxi="" data-bid="');
         renderState$jscomp$1.buffer += renderState$jscomp$2.boundaryPrefix;
         var chunk$jscomp$2 = id.toString(16);
         renderState$jscomp$1.buffer += chunk$jscomp$2;
         scriptFormat && (renderState$jscomp$1.buffer += '"');
-        if (errorDigest)
-          if (scriptFormat) {
-            renderState$jscomp$1.buffer += ",";
-            var chunk$jscomp$3 = escapeJSStringsForInstructionScripts(
-              errorDigest || ""
-            );
-            renderState$jscomp$1.buffer += chunk$jscomp$3;
-          } else {
+        if (null != errorDigest)
+          if (scriptFormat)
+            if (((renderState$jscomp$1.buffer += ","), null == errorDigest))
+              renderState$jscomp$1.buffer += "null";
+            else {
+              var chunk$jscomp$3 =
+                escapeJSStringsForInstructionScripts(errorDigest);
+              renderState$jscomp$1.buffer += chunk$jscomp$3;
+            }
+          else if (null != errorDigest) {
             renderState$jscomp$1.buffer += '" data-dgst="';
-            var chunk$jscomp$4 = escapeTextForBrowser(errorDigest || "");
+            var chunk$jscomp$4 = escapeTextForBrowser(errorDigest);
             renderState$jscomp$1.buffer += chunk$jscomp$4;
           }
         var JSCompiler_inline_result = scriptFormat
@@ -6491,12 +6760,12 @@ function flushCompletedQueues(request, destination) {
       flushingPartialBoundaries = !0;
       var partialBoundaries = request.partialBoundaries;
       for (i = 0; i < partialBoundaries.length; i++) {
-        var boundary$71 = partialBoundaries[i];
+        var boundary$74 = partialBoundaries[i];
         a: {
           clientRenderedBoundaries = request;
           boundary = destination;
-          flushedByteSize = boundary$71.byteSize;
-          var completedSegments = boundary$71.completedSegments;
+          flushedByteSize = boundary$74.byteSize;
+          var completedSegments = boundary$74.completedSegments;
           for (
             JSCompiler_inline_result = 0;
             JSCompiler_inline_result < completedSegments.length;
@@ -6506,7 +6775,7 @@ function flushCompletedQueues(request, destination) {
               !flushPartiallyCompletedSegment(
                 clientRenderedBoundaries,
                 boundary,
-                boundary$71,
+                boundary$74,
                 completedSegments[JSCompiler_inline_result]
               )
             ) {
@@ -6516,10 +6785,10 @@ function flushCompletedQueues(request, destination) {
               break a;
             }
           completedSegments.splice(0, JSCompiler_inline_result);
-          var row = boundary$71.row;
+          var row = boundary$74.row;
           null !== row &&
             row.together &&
-            1 === boundary$71.pendingTasks &&
+            1 === boundary$74.pendingTasks &&
             (1 === row.pendingTasks
               ? unblockSuspenseListRow(
                   clientRenderedBoundaries,
@@ -6529,7 +6798,7 @@ function flushCompletedQueues(request, destination) {
               : row.pendingTasks--);
           JSCompiler_inline_result$jscomp$0 = writeHoistablesForBoundary(
             boundary,
-            boundary$71.contentState,
+            boundary$74.contentState,
             clientRenderedBoundaries.renderState
           );
         }
@@ -6554,47 +6823,83 @@ function flushCompletedQueues(request, destination) {
     }
   } finally {
     (flushingPartialBoundaries = !1),
+      (i = request.postponedState),
+      null !== i && (i.nextSegmentId = request.nextSegmentId),
       0 === request.allPendingTasks &&
         0 === request.clientRenderedBoundaries.length &&
         0 === request.completedBoundaries.length &&
+        0 === request.partialBoundaries.length &&
         ((request.flushScheduled = !1),
         (i = request.resumableState),
         i.hasBody && writeChunk(destination, endChunkForTag("body")),
         i.hasHtml && writeChunk(destination, endChunkForTag("html")),
-        (request.status = 14),
+        endRenderLifetime(request),
+        (request.status = 13),
         (destination.done = !0),
         (request.destination = null));
   }
+}
+function runInRequestContext(request, callback, arg) {
+  var requestContext = request.requestContext;
+  null !== requestContext
+    ? requestContext(callback, request, arg)
+    : callback(request, arg);
 }
 function enqueueFlush(request) {
   !1 === request.flushScheduled &&
     0 === request.pingedTasks.length &&
     null !== request.destination &&
-    (request.flushScheduled = !0);
+    ((request.flushScheduled = !0),
+    runInRequestContext(request, performScheduledFlush, null));
 }
-function abort(request, reason) {
-  if (11 === request.status || 10 === request.status) request.status = 12;
+function performScheduledFlush(request) {
+  var destination = request.destination;
+  destination
+    ? flushCompletedQueues(request, destination)
+    : (request.flushScheduled = !1);
+}
+function finishAbort(request, abortableTasks) {
   try {
-    var abortableTasks = request.abortableTasks;
     if (0 < abortableTasks.size) {
-      var error =
-        void 0 === reason
-          ? Error("The render was aborted by the server without a reason.")
-          : "object" === typeof reason &&
-              null !== reason &&
-              "function" === typeof reason.then
-            ? Error("The render was aborted by the server with a promise.")
-            : reason;
-      request.fatalError = error;
+      var error = request.fatalError;
       abortableTasks.forEach(function (task) {
-        return abortTask(task, request, error);
+        return finishAbortedTask(task, request, error);
       });
       abortableTasks.clear();
     }
     null !== request.destination &&
       flushCompletedQueues(request, request.destination);
-  } catch (error$73) {
-    logRecoverableError(request, error$73, {}), fatalError(request, error$73);
+  } catch (error$77) {
+    logRecoverableError(request, error$77, {}), fatalError(request, error$77);
+  }
+}
+function endRenderLifetime(request) {
+  request = request.renderLifetimeController;
+  null !== request && request.abort("The render ended.");
+}
+function abort(request, reason) {
+  if (!(request.aborted || (11 !== request.status && 10 !== request.status))) {
+    endRenderLifetime(request);
+    var isRecoverableReason =
+      "object" === typeof reason &&
+      null !== reason &&
+      reason.$$typeof === REACT_RECOVERABLE_TYPE;
+    request.aborted = !0;
+    reason = isRecoverableReason
+      ? createRecoverableError(reason)
+      : void 0 === reason
+        ? Error("The render was aborted by the server without a reason.")
+        : "object" === typeof reason &&
+            null !== reason &&
+            "function" === typeof reason.then
+          ? Error("The render was aborted by the server with a promise.")
+          : reason;
+    request.fatalError = reason;
+    reason = request.abortableTasks;
+    reason.forEach(function (task) {
+      return abortTask(task, request);
+    });
+    runInRequestContext(request, finishAbort, reason);
   }
 }
 function addToReplayParent(node, parentKeyPath, trackedPostpones) {
@@ -6629,7 +6934,7 @@ exports.hasFinished = function (stream) {
 exports.renderNextChunk = function (stream) {
   var request = stream.request;
   stream = stream.destination;
-  if (14 !== request.status && 13 !== request.status) {
+  if (!(request.aborted || 11 < request.status)) {
     var prevContext = currentActiveSnapshot,
       prevDispatcher = ReactSharedInternals.H;
     ReactSharedInternals.H = HooksDispatcher;
@@ -6645,187 +6950,242 @@ exports.renderNextChunk = function (stream) {
       for (i = 0; i < pingedTasks.length; i++) {
         var task = pingedTasks[i],
           segment = task.blockedSegment;
-        if (null === segment) {
-          var task$jscomp$0 = task;
-          if (0 !== task$jscomp$0.replay.pendingTasks) {
-            switchContext(task$jscomp$0.context);
-            try {
-              "number" === typeof task$jscomp$0.replay.slots
-                ? resumeNode(
-                    request,
-                    task$jscomp$0,
-                    task$jscomp$0.replay.slots,
-                    task$jscomp$0.node,
-                    task$jscomp$0.childIndex
-                  )
-                : retryNode(request, task$jscomp$0);
-              if (
-                1 === task$jscomp$0.replay.pendingTasks &&
-                0 < task$jscomp$0.replay.nodes.length
-              )
-                throw Error(
-                  "Couldn't find all resumable slots by key/index during replaying. The tree doesn't match so React will fallback to client rendering."
-                );
-              task$jscomp$0.replay.pendingTasks--;
-              task$jscomp$0.abortSet.delete(task$jscomp$0);
-              finishedTask(
-                request,
-                task$jscomp$0.blockedBoundary,
-                task$jscomp$0.row,
-                null
-              );
-            } catch (thrownValue) {
-              resetHooksState();
-              var x =
-                thrownValue === SuspenseException
-                  ? getSuspendedThenable()
-                  : thrownValue;
-              if (
-                "object" === typeof x &&
-                null !== x &&
-                "function" === typeof x.then
-              ) {
-                var ping = task$jscomp$0.ping;
-                x.then(ping, ping);
-                task$jscomp$0.thenableState =
-                  thrownValue === SuspenseException
-                    ? getThenableStateAfterSuspending()
-                    : null;
-              } else {
+        if (null === segment)
+          b: {
+            var task$jscomp$0 = task;
+            if (0 !== task$jscomp$0.replay.pendingTasks) {
+              var prevTask = request.currentTask;
+              request.currentTask = task$jscomp$0;
+              switchContext(task$jscomp$0.context);
+              var startNode = task$jscomp$0.node;
+              try {
+                "number" === typeof task$jscomp$0.replay.slots
+                  ? resumeNode(
+                      request,
+                      task$jscomp$0,
+                      task$jscomp$0.replay.slots,
+                      task$jscomp$0.node,
+                      task$jscomp$0.childIndex
+                    )
+                  : retryNode(request, task$jscomp$0);
+                if (
+                  1 === task$jscomp$0.replay.pendingTasks &&
+                  0 < task$jscomp$0.replay.nodes.length
+                )
+                  throw Error(
+                    "Couldn't find all resumable slots by key/index during replaying. The tree doesn't match so React will fallback to client rendering."
+                  );
                 task$jscomp$0.replay.pendingTasks--;
                 task$jscomp$0.abortSet.delete(task$jscomp$0);
-                var errorInfo = getThrownInfo(task$jscomp$0.componentStack),
-                  boundary = task$jscomp$0.blockedBoundary,
-                  error$jscomp$0 =
-                    12 === request.status ? request.fatalError : x,
-                  replayNodes = task$jscomp$0.replay.nodes,
-                  resumeSlots = task$jscomp$0.replay.slots,
-                  errorDigest = logRecoverableError(
-                    request,
-                    error$jscomp$0,
-                    errorInfo
-                  );
-                abortRemainingReplayNodes(
-                  request,
-                  boundary,
-                  replayNodes,
-                  resumeSlots,
-                  error$jscomp$0,
-                  errorDigest
-                );
-                request.pendingRootTasks--;
-                0 === request.pendingRootTasks && completeShell(request);
-                request.allPendingTasks--;
-                0 === request.allPendingTasks && completeAll(request);
-              }
-            } finally {
-            }
-          }
-        } else {
-          task$jscomp$0 = task;
-          var segment$jscomp$0 = segment;
-          if (0 === segment$jscomp$0.status) {
-            segment$jscomp$0.status = 6;
-            switchContext(task$jscomp$0.context);
-            var childrenLength = segment$jscomp$0.children.length,
-              chunkLength = segment$jscomp$0.chunks.length;
-            try {
-              retryNode(request, task$jscomp$0),
-                pushSegmentFinale(
-                  segment$jscomp$0.chunks,
-                  request.renderState,
-                  segment$jscomp$0.lastPushedText,
-                  segment$jscomp$0.textEmbedded
-                ),
-                task$jscomp$0.abortSet.delete(task$jscomp$0),
-                (segment$jscomp$0.status = 1),
                 finishedTask(
                   request,
                   task$jscomp$0.blockedBoundary,
                   task$jscomp$0.row,
-                  segment$jscomp$0
+                  null
                 );
-            } catch (thrownValue) {
-              resetHooksState();
-              segment$jscomp$0.children.length = childrenLength;
-              segment$jscomp$0.chunks.length = chunkLength;
-              var x$jscomp$0 =
-                thrownValue === SuspenseException
-                  ? getSuspendedThenable()
-                  : 12 === request.status
-                    ? request.fatalError
-                    : thrownValue;
-              if (12 === request.status && null !== request.trackedPostpones) {
-                var trackedPostpones = request.trackedPostpones,
-                  thrownInfo = getThrownInfo(task$jscomp$0.componentStack);
-                task$jscomp$0.abortSet.delete(task$jscomp$0);
-                logRecoverableError(request, x$jscomp$0, thrownInfo);
-                trackPostpone(
-                  request,
-                  trackedPostpones,
-                  task$jscomp$0,
-                  segment$jscomp$0
-                );
-                finishedTask(
-                  request,
-                  task$jscomp$0.blockedBoundary,
-                  task$jscomp$0.row,
-                  segment$jscomp$0
-                );
-              } else if (
-                "object" === typeof x$jscomp$0 &&
-                null !== x$jscomp$0 &&
-                "function" === typeof x$jscomp$0.then
-              ) {
-                segment$jscomp$0.status = 0;
-                task$jscomp$0.thenableState =
+              } catch (thrownValue) {
+                resetHooksState();
+                var x =
                   thrownValue === SuspenseException
-                    ? getThenableStateAfterSuspending()
-                    : null;
-                var ping$jscomp$0 = task$jscomp$0.ping;
-                x$jscomp$0.then(ping$jscomp$0, ping$jscomp$0);
-              } else {
-                var errorInfo$jscomp$0 = getThrownInfo(
-                  task$jscomp$0.componentStack
-                );
-                task$jscomp$0.abortSet.delete(task$jscomp$0);
-                segment$jscomp$0.status = 4;
-                var boundary$jscomp$0 = task$jscomp$0.blockedBoundary,
-                  row = task$jscomp$0.row;
-                null !== row &&
-                  0 === --row.pendingTasks &&
-                  finishSuspenseListRow(request, row);
-                request.allPendingTasks--;
-                var errorDigest$jscomp$0 = logRecoverableError(
-                  request,
-                  x$jscomp$0,
-                  errorInfo$jscomp$0
-                );
-                if (null === boundary$jscomp$0) fatalError(request, x$jscomp$0);
-                else if (
-                  (boundary$jscomp$0.pendingTasks--,
-                  4 !== boundary$jscomp$0.status)
-                ) {
-                  boundary$jscomp$0.status = 4;
-                  boundary$jscomp$0.errorDigest = errorDigest$jscomp$0;
-                  untrackBoundary(request, boundary$jscomp$0);
-                  var boundaryRow = boundary$jscomp$0.row;
-                  null !== boundaryRow &&
-                    0 === --boundaryRow.pendingTasks &&
-                    finishSuspenseListRow(request, boundaryRow);
-                  boundary$jscomp$0.parentFlushed &&
-                    request.clientRenderedBoundaries.push(boundary$jscomp$0);
-                  0 === request.pendingRootTasks &&
-                    null === request.trackedPostpones &&
-                    null !== boundary$jscomp$0.preamble &&
-                    preparePreamble(request);
+                    ? getSuspendedThenable()
+                    : thrownValue;
+                if (request.aborted)
+                  thrownValue === SuspenseException &&
+                    (task$jscomp$0.thenableState =
+                      getThenableStateAfterSuspending()),
+                    (request.currentTask = prevTask),
+                    abortTask(task$jscomp$0, request),
+                    task$jscomp$0.abortSet.delete(task$jscomp$0),
+                    finishAbortedTask(
+                      task$jscomp$0,
+                      request,
+                      request.fatalError
+                    );
+                else {
+                  if ("object" === typeof x && null !== x) {
+                    if ("function" === typeof x.then) {
+                      var ping = task$jscomp$0.ping;
+                      x.then(ping.resolve, ping.reject);
+                      task$jscomp$0.thenableState =
+                        thrownValue === SuspenseException
+                          ? getThenableStateAfterSuspending()
+                          : null;
+                      break b;
+                    }
+                    if (
+                      "Maximum call stack size exceeded" === x.message &&
+                      task$jscomp$0.node !== startNode
+                    ) {
+                      task$jscomp$0.thenableState = null;
+                      request.pingedTasks.push(task$jscomp$0);
+                      break b;
+                    }
+                  }
+                  task$jscomp$0.replay.pendingTasks--;
+                  task$jscomp$0.abortSet.delete(task$jscomp$0);
+                  var errorInfo = getThrownInfo(task$jscomp$0.componentStack),
+                    boundary = task$jscomp$0.blockedBoundary,
+                    error$jscomp$0 = request.aborted ? request.fatalError : x,
+                    replayNodes = task$jscomp$0.replay.nodes,
+                    resumeSlots = task$jscomp$0.replay.slots,
+                    errorDigest = logRecoverableError(
+                      request,
+                      error$jscomp$0,
+                      errorInfo
+                    );
+                  abortRemainingReplayNodes(
+                    request,
+                    boundary,
+                    replayNodes,
+                    resumeSlots,
+                    error$jscomp$0,
+                    errorDigest
+                  );
+                  request.pendingRootTasks--;
+                  0 === request.pendingRootTasks && completeShell(request);
+                  request.allPendingTasks--;
+                  0 === request.allPendingTasks && completeAll(request);
                 }
-                0 === request.allPendingTasks && completeAll(request);
+              } finally {
+                request.currentTask = prevTask;
               }
-            } finally {
             }
           }
-        }
+        else
+          b: {
+            task$jscomp$0 = task;
+            var segment$jscomp$0 = segment;
+            if (0 === segment$jscomp$0.status) {
+              var prevTask$jscomp$0 = request.currentTask;
+              request.currentTask = task$jscomp$0;
+              switchContext(task$jscomp$0.context);
+              var childrenLength = segment$jscomp$0.children.length,
+                chunkLength = segment$jscomp$0.chunks.length,
+                startNode$jscomp$0 = task$jscomp$0.node;
+              try {
+                retryNode(request, task$jscomp$0),
+                  pushSegmentFinale(
+                    segment$jscomp$0.chunks,
+                    request.renderState,
+                    segment$jscomp$0.lastPushedText,
+                    segment$jscomp$0.textEmbedded
+                  ),
+                  task$jscomp$0.abortSet.delete(task$jscomp$0),
+                  (segment$jscomp$0.status = 1),
+                  finishedTask(
+                    request,
+                    task$jscomp$0.blockedBoundary,
+                    task$jscomp$0.row,
+                    segment$jscomp$0
+                  );
+              } catch (thrownValue) {
+                resetHooksState();
+                segment$jscomp$0.children.length = childrenLength;
+                segment$jscomp$0.chunks.length = chunkLength;
+                var x$jscomp$0 =
+                  thrownValue === SuspenseException
+                    ? getSuspendedThenable()
+                    : thrownValue;
+                if (request.aborted)
+                  thrownValue === SuspenseException &&
+                    (task$jscomp$0.thenableState =
+                      getThenableStateAfterSuspending()),
+                    (request.currentTask = prevTask$jscomp$0),
+                    abortTask(task$jscomp$0, request),
+                    task$jscomp$0.abortSet.delete(task$jscomp$0),
+                    finishAbortedTask(
+                      task$jscomp$0,
+                      request,
+                      request.fatalError
+                    );
+                else {
+                  if ("object" === typeof x$jscomp$0 && null !== x$jscomp$0) {
+                    if ("function" === typeof x$jscomp$0.then) {
+                      segment$jscomp$0.status = 0;
+                      task$jscomp$0.thenableState =
+                        thrownValue === SuspenseException
+                          ? getThenableStateAfterSuspending()
+                          : null;
+                      var ping$jscomp$0 = task$jscomp$0.ping;
+                      x$jscomp$0.then(
+                        ping$jscomp$0.resolve,
+                        ping$jscomp$0.reject
+                      );
+                      break b;
+                    }
+                    if (
+                      "Maximum call stack size exceeded" ===
+                        x$jscomp$0.message &&
+                      task$jscomp$0.node !== startNode$jscomp$0
+                    ) {
+                      segment$jscomp$0.status = 0;
+                      task$jscomp$0.thenableState = null;
+                      request.pingedTasks.push(task$jscomp$0);
+                      break b;
+                    }
+                  }
+                  var errorInfo$jscomp$0 = getThrownInfo(
+                    task$jscomp$0.componentStack
+                  );
+                  task$jscomp$0.abortSet.delete(task$jscomp$0);
+                  segment$jscomp$0.status = 4;
+                  var boundary$jscomp$0 = task$jscomp$0.blockedBoundary,
+                    row = task$jscomp$0.row;
+                  null !== row &&
+                    0 === --row.pendingTasks &&
+                    finishSuspenseListRow(request, row);
+                  request.allPendingTasks--;
+                  if (null === boundary$jscomp$0)
+                    if (isRecoverableError(x$jscomp$0)) {
+                      var fatalRecoverableError =
+                        cloneRecoverableErrorAsFatal(x$jscomp$0);
+                      logRecoverableError(
+                        request,
+                        fatalRecoverableError,
+                        errorInfo$jscomp$0
+                      );
+                      fatalError(request, fatalRecoverableError);
+                    } else
+                      logRecoverableError(
+                        request,
+                        x$jscomp$0,
+                        errorInfo$jscomp$0
+                      ),
+                        fatalError(request, x$jscomp$0);
+                  else {
+                    var errorDigest$jscomp$0 = logRecoverableError(
+                      request,
+                      x$jscomp$0,
+                      errorInfo$jscomp$0
+                    );
+                    boundary$jscomp$0.pendingTasks--;
+                    if (4 !== boundary$jscomp$0.status) {
+                      boundary$jscomp$0.status = 4;
+                      boundary$jscomp$0.errorDigest = errorDigest$jscomp$0;
+                      untrackBoundary(request, boundary$jscomp$0);
+                      var boundaryRow = boundary$jscomp$0.row;
+                      null !== boundaryRow &&
+                        (request.allPendingTasks++,
+                        0 === --boundaryRow.pendingTasks &&
+                          finishSuspenseListRow(request, boundaryRow),
+                        request.allPendingTasks--);
+                      boundary$jscomp$0.parentFlushed &&
+                        request.clientRenderedBoundaries.push(
+                          boundary$jscomp$0
+                        );
+                      0 === request.pendingRootTasks &&
+                        null === request.trackedPostpones &&
+                        null !== boundary$jscomp$0.preamble &&
+                        preparePreamble(request);
+                    }
+                    0 === request.allPendingTasks && completeAll(request);
+                  }
+                }
+              } finally {
+                request.currentTask = prevTask$jscomp$0;
+              }
+            }
+          }
       }
       pingedTasks.splice(0, i);
       null !== request.destination &&
@@ -6840,18 +7200,20 @@ exports.renderNextChunk = function (stream) {
         (currentRequest = prevRequest);
     }
   }
-  if (13 === request.status)
-    (request.status = 14),
+  if (12 === request.status)
+    (request.status = 13),
       (request = request.fatalError),
+      isRecoverableError(request) &&
+        (request = cloneRecoverableErrorAsFatal(request)),
       (stream.done = !0),
       (stream.fatal = !0),
       (stream.error = request);
-  else if (14 !== request.status && null === request.destination) {
+  else if (13 !== request.status && null === request.destination) {
     request.destination = stream;
     try {
       flushCompletedQueues(request, stream);
-    } catch (error) {
-      logRecoverableError(request, error, {}), fatalError(request, error);
+    } catch (error$76) {
+      logRecoverableError(request, error$76, {}), fatalError(request, error$76);
     }
   }
   if (stream.fatal) throw stream.error;
@@ -6862,14 +7224,17 @@ exports.renderNextChunk = function (stream) {
 exports.renderToStream = function (children, options) {
   var destination = { buffer: "", done: !1, fatal: !1, error: null };
   var JSCompiler_inline_result = options ? options.identifierPrefix : void 0;
-  var streamingFormat = 0;
-  void 0 !== (options ? options.unstable_externalRuntimeSrc : void 0) &&
-    (streamingFormat = 1);
+  var externalRuntimeConfig = options
+      ? options.unstable_externalRuntimeSrc
+      : void 0,
+    streamingFormat = 0;
+  void 0 !== externalRuntimeConfig && (streamingFormat = 1);
   JSCompiler_inline_result = {
     idPrefix:
       void 0 === JSCompiler_inline_result ? "" : JSCompiler_inline_result,
     nextFormID: 0,
     streamingFormat: streamingFormat,
+    externalRuntimeConfig: externalRuntimeConfig,
     bootstrapScriptContent: options ? options.bootstrapScriptContent : void 0,
     bootstrapScripts: options ? options.bootstrapScripts : void 0,
     bootstrapModules: options ? options.bootstrapModules : void 0,
@@ -6885,43 +7250,51 @@ exports.renderToStream = function (children, options) {
     moduleUnknownResources: {},
     moduleScriptResources: {}
   };
-  var externalRuntimeConfig = options
+  var externalRuntimeConfig$jscomp$0 = options
       ? options.unstable_externalRuntimeSrc
       : void 0,
     idPrefix = JSCompiler_inline_result.idPrefix;
-  streamingFormat = [];
+  externalRuntimeConfig = [];
   var externalRuntimeScript = null,
     bootstrapScriptContent = JSCompiler_inline_result.bootstrapScriptContent,
-    bootstrapScripts = JSCompiler_inline_result.bootstrapScripts,
-    bootstrapModules = JSCompiler_inline_result.bootstrapModules;
+    bootstrapScripts = JSCompiler_inline_result.bootstrapScripts;
+  streamingFormat = JSCompiler_inline_result.bootstrapModules;
   void 0 !== bootstrapScriptContent &&
-    (streamingFormat.push("<script"),
-    pushCompletedShellIdAttribute(streamingFormat, JSCompiler_inline_result),
-    streamingFormat.push(
+    (externalRuntimeConfig.push("<script"),
+    pushCompletedShellIdAttribute(
+      externalRuntimeConfig,
+      JSCompiler_inline_result
+    ),
+    externalRuntimeConfig.push(
       ">",
       ("" + bootstrapScriptContent).replace(scriptRegex, scriptReplacer),
       "\x3c/script>"
     ));
-  void 0 !== externalRuntimeConfig &&
-    ("string" === typeof externalRuntimeConfig
-      ? ((externalRuntimeScript = { src: externalRuntimeConfig, chunks: [] }),
+  void 0 !== externalRuntimeConfig$jscomp$0 &&
+    ("string" === typeof externalRuntimeConfig$jscomp$0
+      ? ((externalRuntimeScript = {
+          src: externalRuntimeConfig$jscomp$0,
+          chunks: []
+        }),
         pushScriptImpl(externalRuntimeScript.chunks, {
-          src: externalRuntimeConfig,
+          src: externalRuntimeConfig$jscomp$0,
           async: !0,
+          crossOrigin: void 0,
           integrity: void 0,
           nonce: void 0
         }))
       : ((externalRuntimeScript = {
-          src: externalRuntimeConfig.src,
+          src: externalRuntimeConfig$jscomp$0.src,
           chunks: []
         }),
         pushScriptImpl(externalRuntimeScript.chunks, {
-          src: externalRuntimeConfig.src,
+          src: externalRuntimeConfig$jscomp$0.src,
           async: !0,
-          integrity: externalRuntimeConfig.integrity,
+          crossOrigin: externalRuntimeConfig$jscomp$0.crossOrigin,
+          integrity: externalRuntimeConfig$jscomp$0.integrity,
           nonce: void 0
         })));
-  externalRuntimeConfig = {
+  externalRuntimeConfig$jscomp$0 = {
     placeholderPrefix: idPrefix + "P:",
     segmentPrefix: idPrefix + "S:",
     boundaryPrefix: idPrefix + "B:",
@@ -6929,7 +7302,7 @@ exports.renderToStream = function (children, options) {
     startInlineStyle: "<style",
     preamble: createPreambleState(),
     externalRuntimeScript: externalRuntimeScript,
-    bootstrapChunks: streamingFormat,
+    bootstrapChunks: externalRuntimeConfig,
     importMapChunks: [],
     onHeaders: void 0,
     headers: null,
@@ -6989,34 +7362,37 @@ exports.renderToStream = function (children, options) {
       scriptConfig.moduleScriptResources[href] = null;
       scriptConfig = [];
       pushLinkImpl(scriptConfig, props);
-      externalRuntimeConfig.bootstrapScripts.add(scriptConfig);
-      streamingFormat.push(
+      externalRuntimeConfig$jscomp$0.bootstrapScripts.add(scriptConfig);
+      externalRuntimeConfig.push(
         '<script src="',
         escapeTextForBrowser(externalRuntimeScript),
         '"'
       );
       "string" === typeof integrity &&
-        streamingFormat.push(
+        externalRuntimeConfig.push(
           ' integrity="',
           escapeTextForBrowser(integrity),
           '"'
         );
       "string" === typeof bootstrapScriptContent &&
-        streamingFormat.push(
+        externalRuntimeConfig.push(
           ' crossorigin="',
           escapeTextForBrowser(bootstrapScriptContent),
           '"'
         );
-      pushCompletedShellIdAttribute(streamingFormat, JSCompiler_inline_result);
-      streamingFormat.push(' async="">\x3c/script>');
+      pushCompletedShellIdAttribute(
+        externalRuntimeConfig,
+        JSCompiler_inline_result
+      );
+      externalRuntimeConfig.push(' async="">\x3c/script>');
     }
-  if (void 0 !== bootstrapModules)
+  if (void 0 !== streamingFormat)
     for (
       bootstrapScripts = 0;
-      bootstrapScripts < bootstrapModules.length;
+      bootstrapScripts < streamingFormat.length;
       bootstrapScripts++
     )
-      (props = bootstrapModules[bootstrapScripts]),
+      (props = streamingFormat[bootstrapScripts]),
         (bootstrapScriptContent = externalRuntimeScript = void 0),
         (integrity = {
           rel: "modulepreload",
@@ -7040,36 +7416,37 @@ exports.renderToStream = function (children, options) {
         (props.moduleScriptResources[scriptConfig] = null),
         (props = []),
         pushLinkImpl(props, integrity),
-        externalRuntimeConfig.bootstrapScripts.add(props),
-        streamingFormat.push(
+        externalRuntimeConfig$jscomp$0.bootstrapScripts.add(props),
+        externalRuntimeConfig.push(
           '<script type="module" src="',
           escapeTextForBrowser(idPrefix),
           '"'
         ),
         "string" === typeof bootstrapScriptContent &&
-          streamingFormat.push(
+          externalRuntimeConfig.push(
             ' integrity="',
             escapeTextForBrowser(bootstrapScriptContent),
             '"'
           ),
         "string" === typeof externalRuntimeScript &&
-          streamingFormat.push(
+          externalRuntimeConfig.push(
             ' crossorigin="',
             escapeTextForBrowser(externalRuntimeScript),
             '"'
           ),
         pushCompletedShellIdAttribute(
-          streamingFormat,
+          externalRuntimeConfig,
           JSCompiler_inline_result
         ),
-        streamingFormat.push(' async="">\x3c/script>');
-  streamingFormat = createFormatContext(0, null, 0, null);
+        externalRuntimeConfig.push(' async="">\x3c/script>');
+  externalRuntimeConfig = createFormatContext(0, null, 0, null);
   options = new RequestInstance(
     JSCompiler_inline_result,
+    externalRuntimeConfig$jscomp$0,
     externalRuntimeConfig,
-    streamingFormat,
     options ? options.progressiveChunkSize : void 0,
     options.onError,
+    options.onBrowserBailout,
     void 0,
     void 0,
     void 0,
@@ -7080,7 +7457,7 @@ exports.renderToStream = function (children, options) {
     options,
     0,
     null,
-    streamingFormat,
+    externalRuntimeConfig,
     !1,
     !1
   );
@@ -7096,7 +7473,7 @@ exports.renderToStream = function (children, options) {
     null,
     options.abortableTasks,
     null,
-    streamingFormat,
+    externalRuntimeConfig,
     null,
     emptyTreeContext,
     null,
@@ -7104,7 +7481,6 @@ exports.renderToStream = function (children, options) {
   );
   pushComponentStack(children);
   options.pingedTasks.push(children);
-  options.flushScheduled = null !== options.destination;
   if (destination.fatal) throw destination.error;
   return { destination: destination, request: options };
 };
